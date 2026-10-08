@@ -1081,6 +1081,15 @@ fn horizontal_tab_layout(
     scroll_into_view: Option<usize>,
 ) -> HorizontalTabLayout {
     let bar = layout.bar;
+    // Keep the titlebar's top strip free of tab hits so crowded tabs still
+    // leave a continuous window-drag target above them.
+    let top_inset = if layout.custom_chrome {
+        (bar.h * 0.3).round()
+    } else {
+        0.0
+    };
+    let tab_y = bar.y + top_inset;
+    let tab_h = bar.h - top_inset;
     let drag_handle_w = custom_tab_drag_handle_w(layout);
     let tab_start = bar.x + custom_left_reserved(layout) + drag_handle_w;
     let status_w = horizontal_status_slot_w(layout, ephemeral);
@@ -1102,8 +1111,8 @@ fn horizontal_tab_layout(
         tab_count,
         tab_start,
         tab_limit,
-        bar.y,
-        bar.h,
+        tab_y,
+        tab_h,
         px(layout, TAB_W),
         px(layout, MIN_TAB_W),
         scroll,
@@ -1114,15 +1123,15 @@ fn horizontal_tab_layout(
         .unwrap_or(tab_start);
     let new_tab = Rect {
         x: tab_end.min(new_tab_limit).max(bar.x),
-        y: bar.y,
+        y: tab_y,
         w: new_tab_w,
-        h: bar.h,
+        h: tab_h,
     };
     let strip = Rect {
         x: tab_start,
-        y: bar.y,
+        y: tab_y,
         w: available,
-        h: bar.h,
+        h: tab_h,
     };
 
     HorizontalTabLayout {
@@ -1156,9 +1165,9 @@ fn horizontal_drag_region_rect(layout: &Layout, new_tab: Rect, settings: Rect) -
     let w = settings.x - x;
     (w > 0.0).then_some(Rect {
         x,
-        y: new_tab.y,
+        y: layout.bar.y,
         w,
-        h: new_tab.h,
+        h: layout.bar.h,
     })
 }
 
@@ -1775,7 +1784,12 @@ fn draw_tab_label(
             },
         ),
     };
-    r.text(queue, rect.x + pad, rect.y + pad, &label, text_color);
+    let text_y = if horizontal {
+        rect.y + (rect.h - r.cell_size().1) * 0.5
+    } else {
+        rect.y + pad
+    };
+    r.text(queue, rect.x + pad, text_y, &label, text_color);
 }
 
 fn active_tab_indicator_rect(rect: Rect, horizontal: bool, scale_factor: f32) -> Rect {
