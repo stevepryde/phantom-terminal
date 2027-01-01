@@ -1,0 +1,119 @@
+namespace phantom
+
+priv fn matches_palette(label: str, query: str) -> bool {
+    let lower = std.text.ascii_lower_str(label)
+    let offset: u64 = 0
+    for scalar in query.chars() {
+        if std.text.is_whitespace(scalar) { continue }
+        let found = false
+        while offset < lower.len() {
+            let ch = std.text.scalar_at(lower, offset)
+            offset = std.text.next_grapheme(lower, offset)
+            if ch == scalar {
+                found = true
+                break
+            }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn Palette.add(mut p: Palette, label: str, move action: Action, hint: str = "") {
+    p.choices.push(Choice { label: label.clone(), action: move action, hint: hint.clone() })
+}
+
+fn Desk.choices(d: Desk, move query: str) -> Palette {
+    let p = Palette { query: move query }
+    for id in ["tab.new", "tab.close", "tab.rename", "settings.toggle"] {
+        let .Some(key) = keybinding_action(id) else { continue }
+        let hint = ""
+        for binding in d.config.keybindings {
+            if binding.action == id {
+                hint = platform_keys(binding.keys)
+                break
+            }
+        }
+        p.add(action_label(id), .Shortcut(.Configured(key)), hint)
+    }
+    for (key, name, keys) in reserved() {
+        if key is .Find | .Fullscreen { p.add(name, .Shortcut(key), keys) }
+    }
+    if d.config.context_actions.enabled {
+        p.add("Focus Context Sidebar", .FocusSidebar)
+        p.add(if d.right() == 0.0 { "Show Context Sidebar" } else { "Hide Context Sidebar" }, .Sidebar)
+    }
+    for profile in d.config.shell_profiles {
+        let label = profile.name
+        p.add("New Tab with $label", .Profile(profile.id.clone()))
+    }
+    for theme in ui_themes() {
+        p.add("UI Theme · $theme", .Preset(theme.clone()), if d.config.ui_theme == theme { "Current" } else { "" })
+    }
+    if !p.query.is_empty() {
+        let pattern = std.text.ascii_lower_str(p.query.trim())
+        p.choices.retain { choice => matches_palette(choice.label, pattern) }
+    }
+    p
+}
+
+fn Desk.update_text(mut d: Desk, move text: str) {
+    if d.overlay is .Find {
+        let i = d.active
+        d.tabs[i].find.query = move text
+        run_query(mut d.tabs[i])
+    } else if d.overlay is .Palette {
+        d.overlay = .Palette(d.choices(move text))
+        d.reveal_row = true
+    } else if d.overlay is .Rename { id, .. } {
+        d.overlay = .Rename { id, value: move text }
+    }
+}
+
+priv fn run_query(mut t: Tab) {
+    t.find.search(t.term)
+    t.find.reveal(mut t.term)
+    t.dirty = true
+    t.find_due = 0
+}
+
+fn Desk.navigate(mut d: Desk, delta: i64) {
+    let .Palette(p) = move std.mem.replace(mut d.overlay, .None) else { return }
+    if !p.choices.is_empty() {
+        p.index = std.num.clamp(p.index.to_i64() + delta, 0, p.choices.len().to_i64() - 1).to_u64()
+    }
+    d.overlay = .Palette(move p)
+    d.reveal_row = true
+}
+
+fn Desk.accept(mut d: Desk, index: Option<u64>) fails { Error } {
+    match move std.mem.replace(mut d.overlay, .None) {
+        .Palette(p) => {
+            let i = index ?? p.index
+            if i >= p.choices.len() {
+                d.overlay = .Palette(move p)
+                return
+            }
+            let choice = p.choices.remove(i) ?? return
+            d.dismiss()
+            d.pending.push(.Do(move choice.action))
+        }
+        .Rename { id, value } => {
+            let name = value.trim()
+            if !context_text(name, 256, true) {
+                d.overlay = .Rename { id, value }
+                fail Error { message: "Use a tab name up to 256 bytes without control characters." }
+            }
+            if d.index(id) is .Some(i) {
+                d.tabs[i].record.title = move name
+                d.mark_tabs()
+            }
+            d.dismiss()
+        }
+        .Paste { id, text } => {
+            d.dismiss()
+            if d.tabs[d.active].id == id { d.tabs[d.active].paste(text)? }
+        }
+        other => d.overlay = move other
+    }
+}

@@ -1,0 +1,244 @@
+namespace phantom
+
+priv fn setting_row(
+    mut v: ui.View<SettingMsg>, label: str, space: f32, body: (mut ui.View<SettingMsg>, f32) -> (),
+) {
+    let style = settings_text(mut v, 13.0, SETTINGS_MUTED)
+    if space < 399.0 {
+        v.col(label, ui.Box { gap: 6.0 }) { mut v =>
+            v.text("label", label, style)
+            body(mut v, space)
+        }
+    } else {
+        v.row(label, ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            v.text_box("label", label, .Fixed { pt: 134.0 }, .Hug, style)
+            body(mut v, space - 146.0)
+        }
+    }
+}
+
+priv fn setting_slider(
+    mut v: ui.View<SettingMsg>, space: f32, label: str, value: f32, display: str,
+    spec: ui.kit.SliderSpec, send: f32 -> SettingMsg,
+) {
+    setting_row(mut v, label, space) { mut v, width =>
+        let full = ui.kit.SliderSpec { width: std.num.max<f32>(16.0, width - 62.0), ..spec }
+        v.row("range", ui.Box { h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center }) { mut v =>
+            settings_slider(mut v, "position", label, value, full, send)
+            let style = v.style(ui.Style {
+                font: ui.Font.aligned(12.0, ui.FACE_MONO, .Right)
+                color: .Some(ui.Color.from_rgb(if spec.disabled { SETTINGS_MUTED } else { SETTINGS_INK }, 1.0))
+            })
+            v.text_box("value", display, .Fill, .Hug, style)
+        }
+    }
+}
+
+// Enum spellings are validated, nonempty ASCII names.
+priv fn setting_name(name: str) -> str {
+    let text = std.text.ascii_upper_str(name[0..1].clone())
+    text.push(name[1..])
+    text
+}
+
+priv fn setting_choices(
+    mut v: ui.View<SettingMsg>, space: f32, label: str, value: str, options: [str], select: (move str) -> SettingMsg,
+) {
+    setting_row(mut v, label, space) { mut v, _width =>
+        v.row("options", ui.Box { gap: 3.0 }) { mut v =>
+            for option in options {
+                let active = option == value
+                let style = v.style(ui.Style {
+                    pad: ui.Insets.xy(3.0, 9.0)
+                    font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center)
+                    ..settings_control(if active { SETTINGS_ACCENT } else { SETTINGS_INK }, active)
+                })
+                v.button_box(option, setting_name(option), .Fill, .Fixed { pt: 34.0 }, style, select(option.clone()))
+                v.describe_radio(active)
+                v.cursor(.Pointer)
+            }
+        }
+    }
+}
+
+priv fn theme_dot(mut v: ui.View<SettingMsg>, name: str) {
+    let style = v.style(ui.Style { corners: .Circle, bg: .Some(ui_theme_accent(name)) })
+    v.rect("accent", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style })
+    v.decorative()
+}
+
+priv fn theme_selector(s: Settings, d: AppConfig, space: f32, mut v: ui.View<SettingMsg>) {
+    let open = s.menu == .Themes
+    setting_row(mut v, "UI theme", space) { mut v, _width =>
+        let style = v.style(settings_control(SETTINGS_INK))
+        v.row("current", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: 10.0, style }) { mut v =>
+            v.on_click(.Menu(.Themes))
+            v.cursor(.Pointer)
+            v.describe_label("UI theme")
+            v.describe(if open { ui.EXPANDED } else { 0 }, setting_name(d.ui_theme))
+            theme_dot(mut v, d.ui_theme)
+            v.text_box("theme", setting_name(d.ui_theme), .Fill, .Hug, settings_text(mut v, 13.0, SETTINGS_INK))
+            v.system_symbol("arrow", if open { "chevron.up" } else { "chevron.down" }, 14.0, 10.0, 1, .Color { color: ui.Color.from_rgb(SETTINGS_MUTED, 1.0) })
+            v.decorative()
+        }
+    }
+    if !open { return }
+    let cols = Vec.filled<ui.GridTrack>(if space >= 440.0 { 4 } else if space >= 330.0 { 3 } else { 2 }, .Fr { n: 1.0 })
+    v.grid("themes", ui.Box { gap: 5.0 }, cols) { mut v =>
+        for name in ui_themes() {
+            let selected = d.ui_theme == name
+            let style = v.style(settings_control(SETTINGS_INK, selected))
+            v.row(name, ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: 8.0, style }) { mut v =>
+                v.on_click(.Theme(name.clone()))
+                v.cursor(.Pointer)
+                v.describe_radio(selected)
+                theme_dot(mut v, name)
+                v.text("theme", setting_name(name), settings_text(mut v, 12.0, SETTINGS_INK))
+            }
+        }
+    }
+}
+
+priv fn font_selector(s: Settings, d: AppConfig, space: f32, mut v: ui.View<SettingMsg>) {
+    let open = s.menu == .Fonts
+    setting_row(mut v, "Font family", space) { mut v, _width =>
+        v.row("font", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            settings_input(mut v, "family", "Font family", d.font_family, { move text => .Font(text) })
+            settings_icon(mut v, "presets", if open { "chevron.up" } else { "chevron.down" }, "Font presets", .Menu(.Fonts))
+            v.describe(if open { ui.EXPANDED } else { 0 }, "")
+        }
+    }
+    if !open { return }
+    let presets: [str; 4] = if std.os.target() is .MacOs {
+        ["monospace", "Menlo", "Monaco", "Courier New"]
+    } else {
+        ["monospace", "DejaVu Sans Mono", "Liberation Mono", "Ubuntu Mono"]
+    }
+    let cols = Vec.filled<ui.GridTrack>(if space >= 328.0 { 2 } else { 1 }, .Fr { n: 1.0 })
+    v.grid("font-options", ui.Box { gap: 5.0 }, cols) { mut v =>
+        for face in presets {
+            let selected = d.font_family == face
+            let style = v.style(settings_control(SETTINGS_INK, selected))
+            v.button_box(face, face, .Fill, .Fixed { pt: 34.0 }, style, .Font(face.clone()))
+            v.describe_radio(selected)
+            v.cursor(.Pointer)
+        }
+    }
+}
+
+priv fn appearance_settings(s: Settings, d: AppConfig, space: f32, mut v: ui.View<SettingMsg>) {
+    theme_selector(s, d, space, mut v)
+    setting_choices(mut v, space, "Background", d.terminal_background, ["phantom", "dragon", "none"], { move name => .Background(name) })
+    setting_slider(mut v, space, "Image opacity", d.terminal_background_opacity.to_f32(), "${d.terminal_background_opacity}%",
+        ui.kit.SliderSpec { max: 60.0, step: 1.0, disabled: d.terminal_background == "none" }, { x => .BackgroundOpacity(x.to_u64()) })
+    setting_slider(mut v, space, "Panel opacity", d.panel_opacity.to_f32(), "${d.panel_opacity}%",
+        ui.kit.SliderSpec { min: 50.0, max: 100.0, step: 1.0 }, { x => .PanelOpacity(x.to_u64()) })
+    settings_line(mut v, "typography")
+    font_selector(s, d, space, mut v)
+    setting_slider(mut v, space, "Font size", d.font_size.to_f32(), "${d.font_size} pt",
+        ui.kit.SliderSpec { min: 8.0, max: 48.0, step: 1.0 }, { x => .FontSize(x.to_u64()) })
+    setting_slider(mut v, space, "Line height", d.line_height.to_f32(), std.text.fmt_f64_fixed(d.line_height, 2),
+        ui.kit.SliderSpec { min: 1.0, max: 2.5, step: 0.05 }, { x => .LineHeight(std.f64.round(x.to_f64() * 100.0) / 100.0) })
+    settings_line(mut v, "caret")
+    setting_choices(mut v, space, "Cursor style", d.cursor_style, ["block", "bar", "underline"], { move shape => .Cursor(shape) })
+    settings_switch(mut v, "blink", "Blink cursor", d.cursor_blink, .Blink)
+}
+
+priv fn terminal_settings(s: Settings, d: AppConfig, space: f32, mut v: ui.View<SettingMsg>) {
+    setting_choices(mut v, space, "Tab layout", d.tab_layout, ["horizontal", "vertical"], { move layout => .Tabs(layout) })
+    if std.os.target() is .MacOs && d.tab_layout == "horizontal" {
+        setting_choices(mut v, space, "Window chrome", d.window_chrome, ["system", "custom"], { move mode => .Chrome(mode) })
+    }
+    settings_line(mut v, "history")
+    setting_row(mut v, "Scrollback target", space) { mut v, width =>
+        v.row("range", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            let spec = ui.kit.SliderSpec { width: std.num.max<f32>(16.0, width - 106.0), max: 1_000_000.0, step: 1000.0 }
+            settings_slider(mut v, "position", "Scrollback target", d.scrollback_lines.to_f32(), spec, { x => .Scrollback("${x.to_u64()}") })
+            settings_input(mut v, "lines", "Scrollback target", s.scrollback, { move text => .Scrollback(text) }, .Fixed { pt: 94.0 })
+        }
+    }
+}
+
+priv fn context_settings(ctx: ContextActionsConfig, mut v: ui.View<SettingMsg>) {
+    settings_switch(mut v, "enabled", "Contextual actions", ctx.enabled, .Context)
+    settings_line(mut v, "providers")
+    let options: [(str, str); 4] = [
+        ("recent-directories", "Recent directories"),
+        ("frequent-commands", "Frequent commands"),
+        ("phantom-manifest", "Phantom manifest"),
+        ("spdeploy", "spdeploy"),
+    ]
+    for (id, name) in options {
+        let .Some(i) = plugin_index(ctx, id) else { continue }
+        let selected = ctx.plugins[i].enabled
+        if ctx.enabled {
+            settings_switch(mut v, id, name, selected, .Plugin(id.clone()))
+        } else {
+            let style = v.style(ui.Style { opacity: 0.6, pad: ui.Insets.xy(16.0, 0.0) })
+            v.row(id, ui.Box { style, h: .Fixed { pt: 42.0 }, align: .Center }) { mut v =>
+                v.describe(ui.DISABLED, "")
+                v.text_box("name", name, .Fill, .Hug, settings_text(mut v, 13.0, SETTINGS_MUTED))
+                v.text("state", if selected { "On" } else { "Off" }, settings_text(mut v, 13.0, SETTINGS_MUTED))
+            }
+        }
+    }
+}
+
+priv fn colour_settings(menu: SettingMenu, t: Theme, space: f32, mut v: ui.View<SettingMsg>) {
+    let hexes = theme_hexes(t)
+    let paired = space >= 478.0
+    let cols = Vec.filled<ui.GridTrack>(if paired { 2 } else { 1 }, .Fr { n: 1.0 })
+    let width = if paired { (space - 16.0) * 0.5 } else { space }
+    v.grid("colours", ui.Box { gap: 16.0 }, cols) { mut v =>
+        for i in 0..20 {
+            // Pair each normal ANSI colour with its bright variant.
+            let index = if paired && i >= 4 { 4 + (i - 4) / 2 + (i % 2) * 8 } else { i }
+            let name = COLOUR_NAMES[index]
+            let hex = hexes[index]
+            let open = menu == .Colour(index)
+            v.col(name, ui.Box { gap: 6.0 }) { mut v =>
+                v.row("swatch", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: 6.0 }) { mut v =>
+                    let style = v.style(ui.Style {
+                        radius: 4.0, bg: .Some(theme_color(hex))
+                        border: .Some(if open { ui.Color.from_rgb(SETTINGS_ACCENT, 1.0) } else { ui.Color.from_rgb(0xffffff, 0.20) })
+                        hover_border: .Some(ui.Color.from_rgb(0xffffff, 0.65))
+                        pressed_border: .Some(ui.Color.from_rgb(SETTINGS_ACCENT, 1.0))
+                        border_w: 1.0
+                    })
+                    v.rect("sample", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, style })
+                    v.on_click(.Menu(.Colour(index)))
+                    v.describe_label("Adjust $name")
+                    v.describe(if open { ui.EXPANDED } else { 0 }, hex)
+                    v.cursor(.Pointer)
+                    v.text_box("name", name, .Fill, .Hug, settings_text(mut v, 12.0, SETTINGS_INK))
+                    settings_input(mut v, "hex", name, hex, { move text => .Colour { index, hex: text } }, .Fixed { pt: 92.0 })
+                }
+                if open { colour_channels(mut v, index, width, hex) }
+            }
+        }
+    }
+}
+
+priv fn colour_channels(mut v: ui.View<SettingMsg>, index: u64, width: f32, hex: str) {
+    let rgba: [u8; 4] = [0, 0, 0, 255]
+    let value = hex.strip_prefix("#") ?? return
+    let count = std.enc.hex_decode(value, mut rgba) ?? return
+    if count < 3 { return }
+    let names: [str; 4] = ["Red", "Green", "Blue", "Alpha"]
+    let channels: u64 = if index == 3 { 4 } else { 3 }
+    let spec = ui.kit.SliderSpec { max: 255.0, step: 1.0, width: std.num.max<f32>(width - 94.0, 16.0) }
+    let label = settings_text(mut v, 12.0, SETTINGS_MUTED)
+    let number = settings_text(mut v, 12.0, SETTINGS_INK, ui.FACE_MONO)
+    for channel in 0..channels {
+        let name = names[channel]
+        v.row(name, ui.Box { gap: 8.0, align: .Center, h: .Fixed { pt: 32.0 } }) { mut v =>
+            v.text_box("label", name, .Fixed { pt: 46.0 }, .Hug, label)
+            settings_slider(mut v, "channel", name, rgba[channel].to_f32(), spec) { x =>
+                let next = rgba
+                next[channel] = x.to_u8()
+                .Colour { index, hex: "#${std.enc.hex_str(next[0..channels])}" }
+            }
+            v.text("value", "${rgba[channel]}", number)
+        }
+    }
+}

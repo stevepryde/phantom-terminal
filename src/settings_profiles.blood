@@ -1,0 +1,139 @@
+namespace phantom
+
+priv fn shell_settings(s: Settings, d: AppConfig, mut v: ui.View<SettingMsg>) {
+    if s.profile is .Some(i) && i < d.shell_profiles.len() {
+        profile_editor(s, d.shell_profiles[i], d.shell_profiles.len(), mut v)
+        return
+    }
+    for i in 0..d.shell_profiles.len() {
+        let p = d.shell_profiles[i]
+        let current = p.id == d.default_shell_profile_id
+        let name = if p.name.is_empty() { p.id.clone() } else { p.name.clone() }
+        let command = if p.command.is_empty() { r"$SHELL" } else { p.command.clone() }
+        let summary = match p.args.len() {
+            0 => command
+            1 => "$command · 1 argument"
+            _ => "$command · ${p.args.len()} arguments"
+        }
+        v.row(p.id, ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+            let style = v.style(ui.Style {
+                radius: 4.0, bg: .Some(ui.Color.clear())
+                hover_bg: .Some(ui.Color.from_rgb(0xffffff, 0.027))
+                pressed_bg: .Some(ui.Color.from_rgb(0x38bdf8, 0.15))
+                clip_children: true
+            })
+            v.col("profile", ui.Box { style, gap: 4.0, h: .Fixed { pt: 52.0 }, justify: .Center }.with_pad_xy(8.0, 0.0)) { mut v =>
+                v.on_click(.EditProfile(i))
+                v.cursor(.Pointer)
+                v.describe_label("Edit $name")
+                v.text_box("name", name, .Fill, .Fixed { pt: 17.0 }, settings_text(mut v, 13.0, SETTINGS_INK, ui.FACE_MEDIUM))
+                v.text_box("command", summary, .Fill, .Fixed { pt: 15.0 }, settings_text(mut v, 12.0, SETTINGS_MUTED, ui.FACE_MONO))
+            }
+            let star = if current { "star.fill" } else { "star" }
+            let label = if current { "$name is the default profile" } else { "Make $name the default profile" }
+            settings_icon(mut v, "default", star, label, .DefaultProfile(i), if current { SETTINGS_ACCENT } else { SETTINGS_MUTED })
+            v.describe_radio(current)
+            settings_icon(mut v, "edit", "pencil", "Edit $name", .EditProfile(i))
+        }
+    }
+    if d.shell_profiles.len() < 64 { settings_button(mut v, "Add profile", .AddProfile, SETTINGS_ACCENT) }
+}
+
+priv fn profile_editor(s: Settings, p: ShellProfile, count: u64, mut v: ui.View<SettingMsg>) {
+    let label = settings_text(mut v, 12.0, SETTINGS_MUTED)
+    v.col("identity", ui.Box { gap: 6.0 }) { mut v =>
+        v.text("label", "Name", label)
+        settings_input(mut v, "name", "Profile name", p.name, { move text => .Profile(.Name(text)) }, .Fill, ui.FACE_REGULAR)
+    }
+    v.col("program", ui.Box { gap: 6.0 }) { mut v =>
+        v.text("label", "Executable", label)
+        settings_input(mut v, "command", r"Use $SHELL", p.command, { move text => .Profile(.Program(text)) })
+        v.describe_label("Executable")
+    }
+    v.col("arguments", ui.Box { gap: 6.0 }) { mut v =>
+        for i in 0..p.args.len() {
+            v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.text("label", "Argument ${i + 1}", label)
+                settings_input(mut v, "value", "Argument ${i + 1}", p.args[i], { move text => .Profile(.Arg { index: i, value: text }) })
+                settings_icon(mut v, "remove", "minus", "Remove argument ${i + 1}", .Profile(.RemoveArg(i)))
+            }
+        }
+        if p.args.len() < 128 { settings_button(mut v, "Add argument", .Profile(.AddArg)) }
+    }
+    v.col("directory", ui.Box { gap: 6.0 }) { mut v =>
+        v.text("label", "Working directory", label)
+        settings_input(mut v, "cwd", "Inherit", p.cwd ?? "", { move text => .Profile(.Directory(text)) })
+        v.describe_label("Working directory")
+    }
+    if count <= 1 { return }
+    settings_line(mut v, "delete")
+    if s.confirm == .DeleteProfile {
+        settings_confirmation(mut v, "Delete this profile?", "Delete", .DeleteProfile)
+    } else {
+        settings_button(mut v, "Delete profile…", .Confirm(.DeleteProfile), SETTINGS_DANGER)
+    }
+}
+
+priv fn settings_confirmation(mut v: ui.View<SettingMsg>, question: str, label: str, move msg: SettingMsg) {
+    v.col("confirm", ui.Box { gap: 8.0 }) { mut v =>
+        v.text_box("question", question, .Fill, .Hug, settings_text(mut v, 13.0, SETTINGS_INK))
+        v.row("choices", ui.Box { gap: 8.0 }) { mut v =>
+            settings_button(mut v, "Cancel", .Confirm(.None))
+            settings_button(mut v, label, move msg, SETTINGS_DANGER)
+        }
+    }
+}
+
+priv fn shortcut_settings(s: Settings, d: AppConfig, space: f32, mut v: ui.View<SettingMsg>) {
+    for i in 0..d.keybindings.len() {
+        let binding = d.keybindings[i]
+        let action = action_label(binding.action)
+        v.col(binding.id, ui.Box { gap: 8.0 }) { mut v =>
+            setting_row(mut v, action, space) { mut v, _width =>
+                v.row("shortcut", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    settings_input(mut v, "keys", "$action shortcut", binding.keys, { move keys => .Shortcut { index: i, keys } })
+                    settings_icon(mut v, "remove", "minus", "Remove $action shortcut", .Confirm(.RemoveBinding(i)))
+                }
+            }
+            if s.confirm == .RemoveBinding(i) {
+                settings_confirmation(mut v, "Remove this shortcut?", "Remove", .RemoveBinding(i))
+            }
+        }
+    }
+    if s.confirm == .ResetBindings {
+        settings_confirmation(mut v, "Reset all shortcuts to their defaults?", "Reset", .ResetBindings)
+    } else {
+        v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+            if d.keybindings.len() < 128 {
+                settings_button(mut v, "Add shortcut", .Menu(.Actions), SETTINGS_ACCENT)
+                v.describe(if s.menu == .Actions { ui.EXPANDED } else { 0 }, "")
+            }
+            settings_button(mut v, "Reset…", .Confirm(.ResetBindings))
+        }
+    }
+    if s.menu == .Actions {
+        let cols = Vec.filled<ui.GridTrack>(if space >= 350.0 { 2 } else { 1 }, .Fr { n: 1.0 })
+        v.grid("add", ui.Box { gap: 6.0 }, cols) { mut v =>
+            let style = v.style(settings_control(SETTINGS_INK))
+            for option in default_keybindings() {
+                v.button_box(option.id, action_label(option.action), .Fill, .Fixed { pt: 34.0 }, style, .AddBinding(option.action.clone()))
+                v.cursor(.Pointer)
+            }
+        }
+    }
+    settings_line(mut v, "fixed")
+    v.text("builtins", "Built-in shortcuts", settings_text(mut v, 14.0, SETTINGS_INK, ui.FACE_MEDIUM))
+    v.describe_heading()
+    let style = v.style(ui.Style {
+        font: ui.Font.aligned(12.0, ui.FACE_MONO, .Right)
+        color: .Some(ui.Color.from_rgb(SETTINGS_MUTED, 1.0))
+    })
+    for (label, keys) in builtin_shortcuts() {
+        v.row(label, ui.Box { min_h: 24.0, gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("label", label, .Fill, .Hug, settings_text(mut v, 13.0, SETTINGS_INK))
+            v.text_box("keys", keys, .Fill, .Hug, style)
+            v.describe_label("$label shortcut")
+            v.describe(ui.READ_ONLY, keys)
+        }
+    }
+}

@@ -1,0 +1,115 @@
+namespace phantom
+
+test "both skill targets receive the published assets and a repeat leaves every file in place" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let temp = cli_fixture()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.Env.Test.set("CODEX_HOME", temp.join("codex")?)
+        std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", temp.join("claude")?)
+        let codex = temp.join("codex/skills/phantom-workflows")?
+        let claude = temp.join("claude/skills/phantom-workflows")?
+        assert dispatch(["skill", "install"]) is .Exit(0)
+        let report = std.sys.Stdio.Capture.stdout_text()?
+        assert report.contains("Installed phantom-workflows for Codex")
+        assert report.contains("Installed phantom-workflows for Claude")
+        for leaf in ["SKILL.md", "agents/openai.yaml"] {
+            let source = std.sys.Fs.read("assets/skills/phantom-workflows/$leaf")?
+            assert std.sys.Fs.read("$codex/$leaf")? == source
+            assert std.sys.Fs.read("$claude/$leaf")? == source
+        }
+        let skill = std.sys.Fs.stat("$codex/SKILL.md")?
+        let agent = std.sys.Fs.stat("$codex/agents/openai.yaml")?
+        let marker = std.sys.Fs.stat("$codex/.phantom-skill")?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch(["skill", "install", "--target=all"]) is .Exit(0)
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Already current phantom-workflows for Claude")
+        assert std.sys.Fs.stat("$codex/SKILL.md")?.inode == skill.inode
+        assert std.sys.Fs.stat("$codex/agents/openai.yaml")?.inode == agent.inode
+        assert std.sys.Fs.stat("$codex/.phantom-skill")?.inode == marker.inode
+    }
+}
+
+test "an unmanaged collision blocks the entire selection until explicitly replaced" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let temp = cli_fixture()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.Env.Test.set("HOME", temp.path())
+        let codex = temp.join(".codex")?
+        let claude = temp.join(".claude/skills/phantom-workflows")?
+        std.sys.Fs.make_dir_all(claude)?
+        std.sys.write_text("$claude/SKILL.md", "local")?
+        std.sys.write_text("$claude/other.txt", "unrelated")?
+        assert dispatch(["skill", "install"]) is .Exit(1)
+        assert !std.sys.Fs.exists(codex)?
+        assert std.sys.Fs.read_text("$claude/SKILL.md")? == "local"
+        assert dispatch(["skill", "install", "--force", "--target=claude"]) is .Exit(0)
+        assert !std.sys.Fs.exists(codex)?
+        assert std.sys.Fs.read_text("$claude/other.txt")? == "unrelated"
+        std.sys.Fs.remove("$claude/.phantom-skill")?
+        assert dispatch(["skill", "install", "--target=claude"]) is .Exit(1)
+        let skill = std.sys.Fs.stat("$claude/SKILL.md")?
+        assert dispatch(["skill", "install", "--target=claude", "--force"]) is .Exit(0)
+        assert std.sys.Fs.stat("$claude/SKILL.md")?.inode == skill.inode
+        assert dispatch(["skill", "install", "--target", "codex"]) is .Exit(0)
+        assert std.sys.Fs.exists("$codex/skills/phantom-workflows/SKILL.md")?
+    }
+}
+
+test "a legacy managed install gains the agent file and retires obsolete marker entries" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let temp = cli_fixture()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.Env.Test.set("CODEX_HOME", temp.path())
+        let root = temp.join("skills/phantom-workflows")?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("$root/SKILL.md", "hello")?
+        std.sys.write_text("$root/retired.md", "local edits to retired file")?
+        // Version-two marker from the old installer (FNV-1a 64 of "hello").
+        std.sys.write_text("$root/.phantom-skill", "schema=2\nfile=a430d84680aabd0b\tSKILL.md\nfile=a430d84680aabd0b\tretired.md\n")?
+        assert dispatch(["skill", "install", "--target=codex"]) is .Exit(0)
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Updated phantom-workflows for Codex")
+        assert std.sys.Fs.read("$root/SKILL.md")? == std.sys.Fs.read("assets/skills/phantom-workflows/SKILL.md")?
+        assert std.sys.Fs.exists("$root/agents/openai.yaml")?
+        assert std.sys.Fs.read_text("$root/retired.md")? == "local edits to retired file"
+        assert !std.sys.Fs.read_text("$root/.phantom-skill")?.contains("retired.md")
+        std.sys.write_text("$root/SKILL.md", "edited")?
+        assert dispatch(["skill", "install", "--target=codex"]) is .Exit(1)
+        assert std.sys.Fs.read_text("$root/SKILL.md")? == "edited"
+        let agent = std.sys.Fs.stat("$root/agents/openai.yaml")?
+        assert dispatch(["skill", "install", "--target=codex", "--force"]) is .Exit(0)
+        assert std.sys.Fs.stat("$root/agents/openai.yaml")?.inode == agent.inode
+    }
+}
+
+test "force never follows or replaces owned links, including a dangling marker" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let temp = cli_fixture()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.Env.Test.set("CODEX_HOME", temp.path())
+        let root = temp.join("skills/phantom-workflows")?
+        let outside = temp.join("outside")?
+        std.sys.Fs.create_dir(outside)?
+        std.sys.write_text("$outside/note", "untouched")?
+        std.sys.Fs.create_dir(temp.join("skills")?)?
+        std.sys.Fs.symlink(outside, root)?
+        assert dispatch(["skill", "install", "--target=codex", "--force"]) is .Exit(1)
+        assert std.sys.Fs.read_link(root)? == outside
+        std.sys.Fs.remove(root)?
+        std.sys.Fs.create_dir(root)?
+        std.sys.Fs.symlink(outside, "$root/agents")?
+        assert dispatch(["skill", "install", "--target=codex", "--force"]) is .Exit(1)
+        assert std.sys.Fs.list(outside)?.len() == 1
+        std.sys.Fs.remove("$root/agents")?
+        std.sys.Fs.create_dir("$root/agents")?
+        for leaf in ["SKILL.md", "agents/openai.yaml", ".phantom-skill"] {
+            let link = "$root/$leaf"
+            let target = if leaf == ".phantom-skill" { "$outside/missing" } else { "$outside/note" }
+            std.sys.Fs.symlink(target, link)?
+            assert dispatch(["skill", "install", "--target=codex", "--force"]) is .Exit(1)
+            assert std.sys.Fs.read_link(link)? == target
+            std.sys.Fs.remove(link)?
+        }
+        assert std.sys.Fs.read_text("$outside/note")? == "untouched"
+        assert !std.sys.Fs.exists("$outside/missing")?
+    }
+}

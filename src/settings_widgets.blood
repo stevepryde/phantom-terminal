@@ -1,0 +1,69 @@
+namespace phantom
+
+// Blood's kit owns snapping and endpoints. Use the app's focus colour for
+// normal controls, leaving red for destructive actions.
+fn settings_slider(mut v: ui.View<SettingMsg>, key: str, label: str, value: f32,
+                   spec: ui.kit.SliderSpec, change: f32 -> SettingMsg) {
+    let width = spec.width
+    let ratio = ui.kit.slider_ratio(value, spec)
+    let travel = std.num.max(1.0, width - 14.0)
+    let x = ratio * travel
+    let style = v.style(ui.Style { opacity: if spec.disabled { 0.42 } else { 1.0 } })
+    v.stack(key, ui.Box { w: fixed(width), h: fixed(30.0), style }) { mut v =>
+        let id = v.scope_id().child("action")
+        let hot = v.is_hovered(id)
+        let track = v.style(ui.Style { radius: 2.0, bg: .Some(color(0x444450)) })
+        let fill = v.style(ui.Style { radius: 2.0, bg: .Some(color(if hot { 0x85d8ff } else { 0x48bcf1 })) })
+        v.col("bar", ui.Box { h: .Fill, justify: .Center }) { mut v =>
+            v.row("rail", ui.Box { h: fixed(4.0), style: track }) { mut v =>
+                if ratio > 0.0 { v.rect("fill", ui.Box { style: fill, w: fixed(x + 7.0), h: .Fill }) }
+            }
+        }
+        let thumb = v.style(ui.Style {
+            corners: .Circle, bg: .Some(color(0xf4f5fa)), focus_for: id,
+            shadow_blur: 4.0, shadow_alpha: 0.4, shadow_dy: 1.0
+        })
+        v.row("position", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: x } }) { mut v =>
+            v.rect("thumb", ui.Box { style: thumb, w: fixed(14.0), h: fixed(14.0) })
+            v.decorative()
+        }
+        v.rect("action", ui.Box.fill())
+        v.describe_label(label)
+        if spec.disabled { v.describe(ui.DISABLED, "") }
+        else {
+            v.on_click(change(ui.kit.slider_step_by(value, 1, spec)))
+            v.cursor(.Pointer)
+            v.describe_range(value, spec.min, spec.max, true, true)
+            v.on_drag { e =>
+                if e.kind is .Cancel { return .None }
+                let target = ui.kit.slider_from_ratio((e.x - e.rect.x - 7.0) / travel, spec)
+                if target == value { .None } else { .Some(change(target)) }
+            }
+            for (k, steps) in [(ui.KeyIn.Left, -1i64), (.Down, -1), (.Right, 1), (.Up, 1), (.PageDown, -10), (.PageUp, 10)] {
+                v.on_key(k, ui.Mods {}, change(ui.kit.slider_step_by(value, steps, spec)))
+            }
+            v.on_key(.Home, ui.Mods {}, change(spec.min))
+            v.on_key(.End, ui.Mods {}, change(spec.max))
+        }
+    }
+}
+
+fn settings_switch(mut v: ui.View<SettingMsg>, key: str, label: str, checked: bool, move message: SettingMsg) {
+    let row = v.style(ui.Style { hover_bg: .Some(color(0xffffff, 0.025)), radius: 4.0 })
+    let bg = v.style(ui.Style {
+        radius: 10.0, bg: .Some(color(if checked { 0x2ca8e1 } else { 0x43434d })), focus_for: v.scope_id().child(key)
+    })
+    let knob = v.style(ui.Style { corners: .Circle, bg: .Some(color(0xffffff)) })
+    v.row(key, ui.Box { h: fixed(34.0), align: .Center, style: row }) { mut v =>
+        v.on_click(move message)
+        v.cursor(.Pointer)
+        v.describe_label(label)
+        v.describe_switch(checked)
+        v.text_box("label", label, .Fill, .Hug, settings_text(mut v, 13.0, SETTINGS_INK))
+        v.row("track", ui.Box { w: fixed(34.0), h: fixed(20.0), style: bg, pad: ui.Insets.all(2.0),
+                               justify: if checked { .End } else { .Start } }) { mut v =>
+            v.rect("knob", ui.Box { w: fixed(16.0), h: fixed(16.0), style: knob })
+            v.decorative()
+        }
+    }
+}

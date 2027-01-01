@@ -1,0 +1,42 @@
+namespace phantom
+
+pub struct Backdrop {
+    priv name: str = ""
+    priv image_id: ui.ImageId = ui.ImageId.none()
+    priv aspect: f32 = 1.0
+}
+
+pub fn Backdrop.update(mut b: Backdrop, mut window: ui.Window, name: str)
+    needs { ui.WindowHost } fails { Error } {
+    if name == b.name { return }
+    if !b.image_id.is_none() { window.release_image(b.image_id) }
+    b.name = name.clone()
+    b.image_id = ui.ImageId.none()
+    if name == "none" { return }
+    let payload = if name == "dragon" { DRAGON_ART } else { PHANTOM_ART }
+    let data = std.enc.base64_decode_vec(payload, .Standard) ?? fail Error { message: "Invalid backdrop" }
+    let art = image.decode(data, image.Caps { max_pixels: 2_000_000 }) ?? fail Error { message: "Cannot decode backdrop" }
+    b.aspect = art.w.to_f32() / art.h.to_f32()
+    b.image_id = window.upload_image(art.pixels, art.w.to_u64(), art.h.to_u64())
+    if b.image_id.is_none() { fail Error { message: "Cannot display backdrop" } }
+}
+
+pub fn Backdrop.draw<M>(b: Backdrop, c: AppConfig, width: f32, height: f32, mut v: ui.View<M>) {
+    let base = v.style(ui.Style { bg: .Some(theme_color(c.theme.background)), clip_children: true })
+    v.stack("backdrop", ui.Box { h: .Fill, align: .Center, justify: .Center, style: base }) { mut v =>
+        if !b.image_id.is_none() && c.terminal_background_opacity > 0 {
+            let w = std.num.max(width, height * b.aspect)
+            let opacity = v.style(ui.Style { opacity: c.terminal_background_opacity.to_f32() / 100.0 })
+            v.image_styled("art", ui.Size.new(w, w / b.aspect), b.image_id, opacity)
+        } else if terminal_pane_wash(c.ui_theme, c.terminal_background) is .Some(colors) {
+            v.canvas_static("wash", ui.Size.new(width, height)) { mut ctx =>
+                let a = ui.canvas.Pt.new(0.0, 0.0)
+                let ne = ui.canvas.Pt.new(width, 0.0)
+                let d = ui.canvas.Pt.new(0.0, height)
+                let e = ui.canvas.Pt.new(width, height)
+                ctx.tri(a, ne, d, colors[0], colors[1], colors[2], 0)
+                ctx.tri(ne, e, d, colors[1], colors[3], colors[2], 0)
+            }
+        }
+    }
+}

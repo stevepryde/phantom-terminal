@@ -1,0 +1,99 @@
+namespace phantom
+
+priv const DEPLOY_FIXTURE: str = r#"name: app
+operation:
+  publish:
+    description: Publish items
+    stage:
+      - type: parallel
+        stages:
+          - {type: deploy, path: services/api.yml, operation: api}
+          - {type: deploy, path: deploy.yml, operation: --local}
+  menu:
+    stage: [{type: deploy, path: unrelated.yml}]
+  --local:
+    stage: []
+"#
+priv const DEPLOY_CHILD: str = r#"name: api
+operation:
+  api:
+    stage: [{type: deploy, path: ../deploy.yml, operation: --local}]
+"#
+
+test "deploy lists only local leaves and binds the exact linked graph before dispatch" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let tmp = context_fixture("deploy")?
+        defer tmp.close_quiet()
+        let file = tmp.join("deploy.yml")?
+        let child = tmp.join("services/api.yml")?
+        assert load_deploy(tmp.path())?.is_none()
+        std.sys.Fs.make_dir_all(tmp.join("services")?)?
+        std.sys.write_text(file, DEPLOY_FIXTURE)?
+        assert (try load_deploy(tmp.path())).is_err()
+        std.sys.write_text(child, DEPLOY_CHILD)?
+        let .Some(graph) = load_deploy(tmp.path())? else { fail Error { message: "Missing deploy." } }
+        assert graph.operations.len() == 2 && graph.sources.len() == 2
+        assert graph.operations[0].name == "publish" && graph.operations[0].description == .Some("Publish items")
+        assert graph.operations[1].description.is_none()
+        assert (try deploy_run(graph, "menu")).is_err()
+        assert (try deploy_run(graph, "api")).is_err()
+        let run = deploy_run(graph, "--local")?
+        assert run.program == "spdeploy" && run.args == ["--config", file.clone(), "--operation=--local"]
+        std.sys.write_text(child, "$DEPLOY_CHILD# changed\n")?
+        assert (try deploy_run(graph, "publish")).is_err()
+        std.sys.write_text(child, DEPLOY_CHILD)?
+        std.sys.write_text(file, "$DEPLOY_FIXTURE# changed\n")?
+        assert (try deploy_run(graph, "publish")).is_err()
+    }
+}
+
+test "deploy rejects symlinked files, parent directories, and paths outside the root" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let tmp = context_fixture("deploy-links")?
+        defer tmp.close_quiet()
+        let file = tmp.join("deploy.yml")?
+        let services = tmp.join("services")?
+        std.sys.write_text(file, DEPLOY_FIXTURE)?
+        std.sys.Fs.make_dir_all(tmp.join("real")?)?
+        std.sys.write_text(tmp.join("real/api.yml")?, DEPLOY_CHILD)?
+        std.os.symlink("real", services)?
+        assert (try load_deploy(tmp.path())).is_err()
+        std.sys.Fs.remove(services)?
+        std.sys.Fs.make_dir_all(services)?
+        std.os.symlink("../real/api.yml", "$services/api.yml")?
+        assert (try load_deploy(tmp.path())).is_err()
+        for path in ["../outside.yml", "/tmp/child.yml", "{{target}}/deploy.yml"] {
+            assert (try deploy_child_path("deploy.yml", path)).is_err()
+        }
+    }
+}
+
+test "deploy submenus do not read their targets and malformed graphs fail closed" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let tmp = context_fixture("deploy-menu")?
+        defer tmp.close_quiet()
+        let file = tmp.join("deploy.yml")?
+        std.sys.write_text(file, "name: menu\noperation:\n  services:\n    stage: [{type: deploy, path: missing.yml}]\n")?
+        let .Some(graph) = load_deploy(tmp.path())? else { fail Error { message: "Missing deploy." } }
+        assert graph.operations.is_empty()
+        for value in ["{stage: nope}", "{stage: [broken]}", "{stage: [{type: parallel}]}", "{stage: [], stage: []}", "{stage: [], description: [bad]}"] {
+            std.sys.write_text(file, "name: app\noperation:\n  bad: $value\n")?
+            assert (try load_deploy(tmp.path())).is_err()
+        }
+    }
+}
+
+test "deploy source byte limit applies to the combined graph" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let tmp = context_fixture("deploy-budget")?
+        defer tmp.close_quiet()
+        std.sys.Fs.make_dir_all(tmp.join("services")?)?
+        let child = tmp.join("services/api.yml")?
+        std.sys.write_text(tmp.join("deploy.yml")?, DEPLOY_FIXTURE)?
+        let padding = std.text.repeat("x", 1_048_575 - DEPLOY_FIXTURE.len() - DEPLOY_CHILD.len())
+        std.sys.write_text(child, "$DEPLOY_CHILD#$padding")?
+        assert load_deploy(tmp.path())?.is_some()
+        std.sys.write_text(child, "$DEPLOY_CHILD#$padding\n")?
+        assert (try load_deploy(tmp.path())).is_err()
+    }
+}

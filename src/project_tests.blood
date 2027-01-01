@@ -1,0 +1,139 @@
+namespace phantom
+
+priv const PROJECT_FIXTURE: str = r#"version: 1
+name: Example
+tabs:
+  - id: api
+    title: Server
+    cwd: api
+    run:
+      program: cargo
+      args: [run, 'one two', '']
+      env: {RUST_LOG: info}
+  - id: shell
+    title: Shell
+"#
+
+priv fn context_fixture(prefix: str) -> std.r#test.TempDir
+    needs { std.os.Libc, std.sys.Fs } fails { Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("target")?
+    std.r#test.TempDir.new_in(canonical_dir("target")?, prefix)?
+}
+
+test "manifest discovery binds exact bytes and canonical directories to structured tasks" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let tmp = context_fixture("project")?
+        defer tmp.close_quiet()
+        let file = tmp.join(".phantom.yml")?
+        let api = tmp.join("api")?
+        assert load_project(tmp.path())?.is_none()
+        std.sys.write_text(file, PROJECT_FIXTURE)?
+        assert (try load_project(tmp.path())).is_err()
+        std.sys.Fs.make_dir_all(api)?
+        let .Some(p) = load_project("$api/..")? else { fail Error { message: "Missing project." } }
+        validate_project(p)?
+        verify_project(p)?
+        assert p.root == tmp.path()
+        assert p.tasks.len() == 2
+        assert p.tasks[0].cwd == api && p.tasks[1].cwd == tmp.path()
+        assert p.tasks[1].run.is_none() && load_project(api)?.is_none()
+        let .Some(run) = p.tasks[0].run else { fail Error { message: "Missing task." } }
+        assert run.program == "cargo" && run.args == ["run", "one two", ""]
+        assert run.env.get("RUST_LOG")? == "info"
+        std.sys.write_text(file, "$PROJECT_FIXTURE# comment\n")?
+        assert (try verify_project(p)).is_err()
+        std.sys.Fs.make_dir_all("$api/api")?
+        std.sys.write_text("$api/.phantom.yml", PROJECT_FIXTURE)?
+        let .Some(other) = load_project(api)? else { fail Error { message: "Missing nested project." } }
+        assert !same_project(p, other)
+    }
+}
+
+test "manifest parser rejects unsupported schema, ambiguous input, and unsafe task data" {
+    let invalid: Vec<str> = [
+        "version: [unterminated"
+        PROJECT_FIXTURE.replace("version: 1", "version: 2")
+        PROJECT_FIXTURE.replace("name: Example", "name: Example\nname: Other")
+        PROJECT_FIXTURE.replace("program: cargo", "program: cargo\n      extra: ignored")
+        PROJECT_FIXTURE.replace("program: cargo", "program: PATH=bin")
+        PROJECT_FIXTURE.replace("program: cargo", "program: \"cargo\\nspoof\"")
+        PROJECT_FIXTURE.replace("id: shell", "id: api")
+        PROJECT_FIXTURE.replace("cwd: api", "cwd: ../other")
+        PROJECT_FIXTURE.replace("cwd: api", "cwd: /tmp")
+        PROJECT_FIXTURE.replace("RUST_LOG: info", "RUST_LOG: [bad]")
+        PROJECT_FIXTURE.replace("RUST_LOG: info", "RUST_LOG: info, RUST_LOG: debug")
+        PROJECT_FIXTURE.replace("info", std.text.repeat("x", 16_385))
+        PROJECT_FIXTURE.replace("run, 'one two', ''", std.text.repeat("arg, ", 129))
+        PROJECT_FIXTURE.replace("title: Shell", "title: \"\\u2003\"")
+        PROJECT_FIXTURE.replace("title: Shell", "title: \"Shell\\u202e\"")
+        PROJECT_FIXTURE.replace("name: Example", "name: &p Example").replace("title: Shell", "title: *p")
+        "$PROJECT_FIXTURE---\nname: more\n"
+    ]
+    for source in invalid { assert (try parse_manifest(source)).is_err() }
+    for key in ["Path", "BASH_ENV", "GIT_DIR", "dyld_insert_libraries", "LD_LIBRARY_PATH", "A-B", "3VAR"] {
+        assert (try parse_manifest(PROJECT_FIXTURE.replace("RUST_LOG", key))).is_err()
+    }
+}
+
+test "persisted task data and resolved paths cannot be substituted after trust" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let tmp = context_fixture("trust")?
+        defer tmp.close_quiet()
+        let file = tmp.join(".phantom.yml")?
+        let api = tmp.join("api")?
+        std.sys.Fs.make_dir_all(tmp.join("one")?)?
+        std.sys.Fs.make_dir_all(tmp.join("two")?)?
+        std.os.symlink("one", api)?
+        std.sys.write_text(file, PROJECT_FIXTURE)?
+        let .Some(p) = load_project(tmp.path())? else { fail Error { message: "Missing project." } }
+        validate_project(p)?
+        assert p.tasks[0].cwd == tmp.join("one")?
+        let forged = p.clone()
+        forged.tasks[0].run = .Some(ContextRun { program: "sh", args: ["-c", "echo ignored"] })
+        assert (try validate_project(forged)).is_err()
+        assert (try verify_project(forged)).is_err()
+        let altered_env = p.clone()
+        let run = p.tasks[0].run.clone() ?? fail Error { message: "Missing task." }
+        run.env.insert("RUST_LOG", "debug")
+        altered_env.tasks[0].run = .Some(move run)
+        assert (try validate_project(altered_env)).is_err()
+        let redirected = p.clone()
+        redirected.tasks[0].cwd = tmp.join("two")?
+        assert (try verify_project(redirected)).is_err()
+        redirected.tasks[0].cwd = "${p.root}/../outside"
+        assert (try validate_project(redirected)).is_err()
+        std.sys.Fs.remove(api)?
+        std.os.symlink("two", api)?
+        assert (try verify_project(p)).is_err()
+    }
+}
+
+test "manifest reads refuse symlinks, escapes, invalid UTF-8 and a file over the byte limit" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let tmp = context_fixture("paths")?
+        defer tmp.close_quiet()
+        let root = tmp.join("project")?
+        std.sys.Fs.make_dir_all(root)?
+        let outside = tmp.join("project-neighbor")?
+        std.sys.Fs.make_dir_all(outside)?
+        let file = "$root/.phantom.yml"
+        std.sys.write_text(tmp.join("source")?, PROJECT_FIXTURE.replace("cwd: api", "cwd: ."))?
+        std.os.symlink("../source", file)?
+        assert (try load_project(root)).is_err()
+        std.sys.Fs.remove(file)?
+        std.sys.write_text(file, PROJECT_FIXTURE)?
+        std.os.symlink(outside, "$root/api")?
+        assert (try load_project(root)).is_err()
+        std.sys.Fs.write(file, [0xff, 0xfe])?
+        assert (try read_context_file(file, 65_536)).is_err()
+        let exact = PROJECT_FIXTURE.replace("cwd: api", "cwd: .")
+        let padded = "$exact#${std.text.repeat("x", 65_535 - exact.len())}"
+        std.sys.write_text(file, padded)?
+        assert load_project(root)?.is_some()
+        std.sys.write_text(file, "$padded\n")?
+        assert (try load_project(root)).is_err()
+        std.sys.Fs.remove(file)?
+        std.sys.Fs.make_dir_all(file)?
+        assert (try load_project(root)).is_err()
+    }
+}

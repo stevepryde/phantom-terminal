@@ -1,0 +1,273 @@
+namespace phantom
+
+@derive(Copy)
+pub enum SkillTarget { All, Codex, Claude }
+
+@derive(Copy)
+pub enum InstallMode { Normal, Force }
+
+priv const SKILL_NAME: str = "phantom-workflows"
+priv const SKILL_MARKER: str = ".phantom-skill"
+
+// Blood 0.0.29 has no include_str. Keep these compiled-in bytes in sync with
+// assets/skills/phantom-workflows. Tests compare both installed files to disk.
+priv const SKILL_TEXT: str = r#"---
+name: phantom-workflows
+description: Create, update, validate, or explain Phantom Terminal `.phantom.yml` project workflows. Use for project sidebar tasks, related services in separate tabs, repeated terminal setup, or invalid Phantom manifests.
+---
+
+# Phantom Workflows
+
+Author the smallest version-one `.phantom.yml` that matches the project's real commands. Phantom owns review, trust, and execution.
+
+## Workflow
+
+1. Inspect repository instructions, documented commands, executable scripts, and any existing manifest.
+2. Preserve unrelated tabs and stable IDs. Every `cwd` is relative to the manifest directory and must already exist within its canonical root.
+3. Represent each independent service or useful shell as one tab.
+4. Run `phantom context validate <manifest-directory>` and fix every error.
+5. Report changed tabs and commands. Validation does not prove that services start.
+
+## Version-one shape
+
+```yaml
+version: 1
+name: Project Name
+tabs:
+  - id: api
+    title: API
+    cwd: services/api
+    run:
+      program: cargo
+      args: [run]
+      env:
+        RUST_LOG: info
+  - id: shell
+    title: Project shell
+    cwd: .
+```
+
+`version`, `name`, and a non-empty `tabs` list are required. Each tab needs a unique identifier-like `id` and non-empty `title`; `cwd` defaults to `.`. Omitting `run` opens the user's validated default shell. `run` accepts only `program`, `args`, and `env`.
+
+## Guardrails
+
+- Use structured program and arguments. Never embed pipes, redirects, command substitution, `&&`, or `sh -c`.
+- Do not create a wrapper merely to bypass structured argv.
+- Never include secrets or credentials in `env`.
+- Never use absolute or parent-traversing `cwd` values or create missing directories to satisfy validation.
+- Do not run or trust tasks on the user's behalf; first-time or changed manifests require Phantom review.
+- Do not invent dependencies, sequencing, readiness checks, restart policies, panes, or other unsupported orchestration fields.
+- If shell semantics are essential, recommend a reviewed project-owned executable instead of weakening the manifest.
+"#
+priv const AGENT_TEXT: str = r#"interface:
+  display_name: "Phantom Workflows"
+  short_description: "Create and validate Phantom project workflows"
+  default_prompt: "Use $phantom-workflows to create or update the Phantom workflow for this project."
+"#
+
+priv struct SkillHome {
+    priv name: str
+    priv root: str
+}
+
+priv fn skill_home(name: str, variable: str, fallback: str) -> SkillHome
+    needs { std.sys.Env } fails { Error } {
+    let config = std.sys.Env.var_strict(variable) catch {
+        std.Malformed { .. } => fail Error { message: "$variable must be UTF-8" }
+    }
+    if config is .Some(path) && !path.is_empty() {
+        return SkillHome { name: name.clone(), root: std.path.join(path, "skills") }
+    }
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else {
+        fail Error { message: "cannot resolve $fallback because neither $variable nor HOME is set" }
+    }
+    SkillHome { name: name.clone(), root: std.path.join(home, "$fallback/skills") }
+}
+
+priv fn bundle_marker() -> str {
+    let skill = std.text.fmt_hex_u64(std.hash.fnv1a(SKILL_TEXT), 16)
+    let agent = std.text.fmt_hex_u64(std.hash.fnv1a(AGENT_TEXT), 16)
+    "schema=2\nfile=$skill\tSKILL.md\nfile=$agent\tagents/openai.yaml\n"
+}
+
+// The marker describes earlier content. It never supplies filesystem paths.
+// Retired entries disappear from the next marker without touching their files.
+priv fn parse_skill_marker(source: str) -> Option<std.BTreeMap<str, u64>> {
+    let hashes = std.BTreeMap.new<str, u64>()
+    let schema = false
+    for line in source.lines() {
+        if line == "schema=2" && !schema {
+            schema = true
+            continue
+        }
+        let record = line.strip_prefix("file=") ?? return .None
+        let fields = record.split_once("\t") ?? return .None
+        let hash = std.num.parse_u64_radix(fields.before, 16) ?? return .None
+        if fields.after.is_empty() || hashes.replace(fields.after, hash).is_some() {
+            return .None
+        }
+    }
+    if !schema || hashes.is_empty() { return .None }
+    .Some(move hashes)
+}
+
+priv fn skill_entry(dir: std.os.DirFd, leaf: str, expected: std.sys.FileKind) -> Option<std.sys.Stat>
+    needs { std.os.Libc } fails { std.os.Errno, Error } {
+    let stat = dir.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return .None }
+            fail std.os.Errno { code }
+        }
+    }
+    let meta = std.sys.stat_meta(stat)
+    if meta.kind != expected {
+        fail Error { message: "refusing symlink or unexpected file type at '$leaf'" }
+    }
+    .Some(meta)
+}
+
+priv enum SkillFile {
+    Missing
+    Oversize
+    Data(std.bytes.Bytes)
+}
+
+// Neither a symlink nor a swapped-in FIFO should be able to redirect or
+// block the install. Only inspect the two owned files and the marker.
+priv fn read_skill_file(dir: std.os.DirFd, leaf: str) -> SkillFile
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, Error } {
+    let .Some(meta) = skill_entry(dir, leaf, .File)? else { return .Missing }
+    let limit: u64 = 1_048_576
+    if meta.len > limit { return .Oversize }
+    let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC | std.os.O_NONBLOCK
+    let file = dir.open_at_bytes(leaf, flags, 0)?
+    defer std.os.close_quiet(move file)
+    .Data(std.sys.Fs.read_regular_bounded_fd(file, limit)?)
+}
+
+@derive(Copy)
+priv struct SkillDiff {
+    priv changed: bool
+    priv collision: bool
+}
+
+priv fn skill_diff(file: SkillFile, previous: Option<u64>, bundled: str) -> SkillDiff {
+    match file {
+        .Missing => SkillDiff { changed: true, collision: previous.is_some() }
+        .Oversize => SkillDiff { changed: true, collision: true }
+        .Data(bytes) => SkillDiff {
+            changed: !std.bytes.eq(bytes, bundled)
+            collision: previous != .Some(std.hash.fnv1a(bytes))
+        }
+    }
+}
+
+@derive(Copy)
+priv struct SkillPlan {
+    priv write_skill: bool
+    priv write_agent: bool
+    priv write_marker: bool
+}
+
+priv fn inspect_skill(dir: std.os.DirFd, mode: InstallMode) -> SkillPlan
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, Error } {
+    let managed: Option<std.BTreeMap<str, u64>> = match read_skill_file(dir, SKILL_MARKER)? {
+        .Data(bytes) => parse_skill_marker(bytes.to_str() ?? "")
+        _ => .None
+    }
+    let old = managed ?? std.BTreeMap.new<str, u64>()
+    let skill = skill_diff(read_skill_file(dir, "SKILL.md")?, old.get_cloned("SKILL.md"), SKILL_TEXT)
+    let agent_file = if skill_entry(dir, "agents", .Dir)?.is_some() {
+        let agents = dir.open_dir_at_nofollow("agents")?
+        defer agents.close_quiet()
+        read_skill_file(agents, "openai.yaml")?
+    } else {
+        SkillFile.Missing
+    }
+    let agent = skill_diff(agent_file, old.get_cloned("agents/openai.yaml"), AGENT_TEXT)
+    let collision = old.is_empty() || skill.collision || agent.collision
+    if mode is .Normal && collision {
+        fail Error { message: "unmanaged or locally modified $SKILL_NAME skill; rerun with --force to replace Phantom-owned files" }
+    }
+    SkillPlan {
+        write_skill: skill.changed
+        write_agent: agent.changed
+        write_marker: collision || skill.changed || agent.changed || old.len() != 2
+    }
+}
+
+priv fn write_skill_file(dir: std.os.DirFd, leaf: str, text: str)
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, Error } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
+    let temp = ".$leaf.phantom-$pid-$nonce.tmp"
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
+    let file = dir.open_at_bytes(temp, flags, 0o644)?
+    errdefer { let _ = try dir.unlink_at(temp, 0) }
+    {
+        defer std.os.close(move file)?
+        std.os.write_all(file, text)?
+        std.os.sync(file)?
+    }
+    let _ = skill_entry(dir, leaf, .File)?
+    dir.rename_at_bytes(temp, dir, leaf)?
+    dir.sync()?
+}
+
+priv fn apply_skill(dir: std.os.DirFd, plan: SkillPlan)
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, Error } {
+    if plan.write_agent {
+        if skill_entry(dir, "agents", .Dir)?.is_none() {
+            dir.mkdir_at_bytes("agents", 0o755)?
+        }
+        let agents = dir.open_dir_at_nofollow("agents")?
+        defer agents.close_quiet()
+        write_skill_file(agents, "openai.yaml", AGENT_TEXT)?
+    }
+    if plan.write_skill { write_skill_file(dir, "SKILL.md", SKILL_TEXT)? }
+    // Publish ownership only after both files have reached their destinations.
+    if plan.write_marker { write_skill_file(dir, SKILL_MARKER, bundle_marker())? }
+}
+
+@derive(Copy)
+priv enum SkillStep { Inspect, Apply }
+
+priv fn visit_skill(home: SkillHome, mode: InstallMode, step: SkillStep) -> str
+    needs { std.os.Libc, std.sys.Fs } fails { Error } {
+    let path = std.path.join(home.root, SKILL_NAME)
+    let status = try {
+        let exists = std.sys.Fs.exists(path)?
+        if !exists {
+            if step is .Inspect { return "" }
+            std.sys.Fs.make_dir_all(home.root)?
+            std.sys.Fs.create_dir(path)?
+        }
+        let dir = std.os.DirFd.open_dir_nofollow(path)?
+        defer dir.close_quiet()
+        let plan = if exists {
+            inspect_skill(dir, mode)?
+        } else {
+            SkillPlan { write_skill: true, write_agent: true, write_marker: true }
+        }
+        if step is .Apply { apply_skill(dir, plan)? }
+        if !exists { "Installed" } else if plan.write_marker { "Updated" } else { "Already current" }
+    } catch {
+        std.os.Errno { code } => fail Error { message: "$path: ${std.os.Errno { code }.message()}" }
+        std.sys.IoError { kind, .. } => fail Error { message: "$path: $kind" }
+        Error { message } => fail Error { message: "$path: $message" }
+    }
+    "$status $SKILL_NAME for ${home.name} at ${std.text.escape_term_hazards(path)}\n"
+}
+
+priv fn install_skill(target: SkillTarget, mode: InstallMode) -> str
+    needs { std.os.Libc, std.sys.Fs, std.sys.Env } fails { Error } {
+    let homes: Vec<SkillHome> = []
+    if target is .All | .Codex { homes.push(skill_home("Codex", "CODEX_HOME", ".codex")?) }
+    if target is .All | .Claude { homes.push(skill_home("Claude", "CLAUDE_CONFIG_DIR", ".claude")?) }
+    // Check for a collision in either target before changing the other one.
+    if homes.len() > 1 {
+        for home in homes { let _ = visit_skill(home, mode, .Inspect)? }
+    }
+    let report = ""
+    for home in homes { report.push(visit_skill(home, mode, .Apply)?) }
+    report
+}

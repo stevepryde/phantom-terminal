@@ -1,0 +1,283 @@
+namespace phantom
+
+// The UI model never owns a live process or a database. Keep the linear
+// resources together and move each child to the reaper exactly once.
+linear struct Runtime {
+    store: Store
+    children: Vec<Option<pty.Pty>> = Vec.new_linear<Option<pty.Pty>>()
+    editors: Vec<std.sys.IoChild> = Vec.new_linear<std.sys.IoChild>()
+    retiring: std.sync.Sink<pty.Pty>
+    pump: Pump = Pump {}
+}
+
+fn Runtime.retire_all(move r: Runtime) -> Store needs { std.sys.Process, StoreSys, pty.PtySys, std.os.Libc } {
+    let Runtime { store, children, editors, retiring, .. } = move r
+    children.drain_with { move slot =>
+        if move slot is .Some(child) { retire(retiring, move child) }
+    }
+    editors.drain_with { move editor => release_editor(move editor) }
+    retiring.close()
+    retiring.release()
+    move store
+}
+
+fn load_settings(mut store: Store, remember: bool) -> Desk
+    needs { std.os.Libc, DirectorySys, std.sys.Env, StoreSys } fails { Error } {
+    let raw = store.load_config()?
+    let c = default_config()
+    let notice = ""
+    if raw is .Some(json) {
+        c = parse_config(json) catch {
+            Error { .. } => {
+                let prefs = recover_preferences(json) catch {
+                    Error { .. } => {
+                        notice = "Invalid settings were backed up. Defaults are in use."
+                        default_config()
+                    }
+                }
+                if notice.is_empty() { notice = "Some saved tasks need review. Your settings were kept." }
+                raw = .Some(store.recover_config(json, prefs)?)
+                move prefs
+            }
+        }
+    }
+    let window = c.window_size ?? WindowSize { width: 1180, height: 760 }
+    let d = Desk {
+        config: move c, stored: move raw, remember,
+        home: login_account().home,
+        width: std.num.max(560.0, window.width.to_f32()),
+        height: std.num.max(340.0, window.height.to_f32()),
+    }
+    d.bindings = Shortcuts.new(d.config.keybindings)
+    d.directories = selected_directories(d.config.context_actions)
+    if store.config_write_blocked {
+        d.notify("Saved settings could not be loaded in full. The original is unchanged and read-only.")
+    } else if !notice.is_empty() { d.notify(move notice) }
+    d
+}
+
+fn Desk.persist_config(mut d: Desk, mut store: Store) needs { StoreSys } fails { Error } {
+    d.config_due = 0
+    // History and geometry are incidental. A recovered, read-only window
+    // can still exit cleanly. Explicit edits use save_preferences directly.
+    if store.config_write_blocked { return }
+    d.stored = .Some(save_preferences(mut store, d.stored, mut d.config)?)
+    d.directories = selected_directories(d.config.context_actions)
+}
+
+fn Desk.persist_tabs(mut d: Desk, store: Store) needs { StoreSys } fails { Error } {
+    if d.tabs_due == 0 { return }
+    if d.tabs.is_empty() {
+        store.clear_tabs()?
+        d.tabs_due = 0
+        return
+    }
+    let records: Vec<TabRecord> = []
+    for i in 0..d.tabs.len() {
+        let record = d.tabs[i].record.clone()
+        record.is_active = i == d.active
+        if record.title.is_empty() {
+            let name = d.tabs[i].name()
+            if context_text(name, 256) { record.title = move name }
+        }
+        records.push(move record)
+    }
+    store.save_tabs(records)?
+    d.tabs_due = 0
+}
+
+fn Desk.visit(mut d: Desk, path: str) needs { std.sys.Clock } {
+    if !d.plugin("recent-directories") || !valid_context_path(path) { return }
+    let now = std.num.max(0, std.time.wall_ns()).to_u64() / 1_000_000
+    record_directory_visit(mut d.config.context_actions, path, now) ?? return
+    d.directories = selected_directories(d.config.context_actions)
+    d.mark_config()
+    d.changed = true
+}
+
+fn Desk.activate(mut d: Desk, i: u64) {
+    if i >= d.tabs.len() { return }
+    if d.active != i {
+        d.reset_input()
+        if d.active < d.tabs.len() { d.tabs[d.active].focus(false) }
+        d.active = i
+        d.tabs[i].focus(d.focused)
+        d.mark_tabs()
+        d.invalidate_context()
+    }
+    d.reveal_tab()
+    d.cwd_due = 0
+    d.wake_cursor()
+}
+
+priv fn win_size(size: vt.GridSize) -> pty.WinSize {
+    pty.WinSize.new(size.rows.to_u16(), size.cols.to_u16())
+}
+
+fn Runtime.open_tab(mut r: Runtime, mut d: Desk, sh: ui.Window, request: NewTabRequest, restoring: bool = false)
+    needs { std.os.Libc, DirectorySys, std.sys.Env, std.sys.Fs, std.sys.Clock, pty.PtySys, ui.WindowHost }
+    fails { Error } {
+    if d.tabs.len() >= MAX_TABS { fail Error { message: "All 128 terminal slots are in use." } }
+    let size = d.size()
+    let launched = spawn_shell(d.config, request, win_size(size))?
+    let Launched { child, cwd, title, return_to_shell } = move launched
+    let fd = nonblocking(child) catch {
+        Error { message } => {
+            retire(r.retiring, move child)
+            fail Error { message }
+        }
+    }
+    if !restoring {
+        d.dismiss()
+        d.visit(cwd)
+    }
+    // UI handles live for one window. Persisted identities can be sparse or
+    // non-numeric, and a tab with no pinned profile follows the user's default.
+    let uid = "${d.next}"
+    while !restoring && d.tabs.any({ t => t.record.id == uid }) {
+        d.next += 1
+        uid = "${d.next}"
+    }
+    let id = d.next
+    d.next += 1
+    let term = make_terminal(size, d.config)
+    let find = Find.open(term)
+    let rec = TabRecord { id: move uid, title: move title, cwd: move cwd }
+    if request is .Shell { profile_id, .. } { rec.shell_profile_id = profile_id.clone() }
+    d.tabs.push(Tab {
+        id, record: move rec, term: move term, find: move find, return_to_shell,
+        fd, wake: sh.watch_fd(fd, READABLE)
+    })
+    r.children.push_linear(.Some(move child))
+    if !restoring {
+        d.activate(d.tabs.len() - 1)
+        d.mark_tabs()
+    }
+}
+
+// A missing directory or profile should leave a usable window. Keep the tab
+// and its position without starting a different program on the user's behalf.
+priv fn Runtime.initial_tab(mut r: Runtime, mut d: Desk, sh: ui.Window, move record: TabRecord, restoring: bool)
+    needs { std.os.Libc, DirectorySys, std.sys.Env, std.sys.Fs, std.sys.Clock, pty.PtySys, ui.WindowHost, StoreSys } {
+    let request = NewTabRequest.Shell { profile_id: record.shell_profile_id.clone(), cwd: record.cwd.clone() }
+    r.open_tab(mut d, sh, request, restoring) catch {
+        Error { message } => {
+            let id = d.next
+            d.next += 1
+            if !restoring { record.id = "$id" }
+            if !context_text(record.title, 256, true) { record.title = "" }
+            let term = make_terminal(d.size(), d.config)
+            let find = Find.open(term)
+            d.tabs.push(Tab {
+                id, record: move record, problem: move message, term: move term, find: move find,
+                return_to_shell: false, fd: -1, wake: .None, readable: false
+            })
+            r.children.push_linear(.None)
+            return
+        }
+    }
+    if !restoring { return }
+    let i = d.tabs.len() - 1
+    d.tabs[i].record.id = record.id
+    d.tabs[i].record.created_at = record.created_at
+    d.tabs[i].record.updated_at = record.updated_at
+    if record.title != (std.path.file_name(record.cwd) ?? "shell") && context_text(record.title, 256) {
+        d.tabs[i].record.title = record.title
+    }
+}
+
+fn Runtime.start(mut r: Runtime, mut d: Desk, sh: ui.Window, launch: Launch)
+    needs { std.os.Libc, DirectorySys, std.sys.Env, std.sys.Fs, std.sys.Clock, pty.PtySys, ui.WindowHost, StoreSys }
+    fails { Error } {
+    if d.remember && d.config.restore_on_launch && launch.cwd.is_none() {
+        let active: u64 = 0
+        for rec in move r.store.load_tabs()? {
+            if rec.is_active { active = d.tabs.len() }
+            r.initial_tab(mut d, sh, move rec, true)
+        }
+        if !d.tabs.is_empty() {
+            d.active = active
+            d.reveal_tab()
+            d.wake_cursor()
+            return
+        }
+    }
+    r.initial_tab(mut d, sh, TabRecord { cwd: (launch.cwd ?? "").clone() }, false)
+}
+
+fn Runtime.close_tab(mut r: Runtime, mut d: Desk, i: u64)
+    needs { std.os.Libc, pty.PtySys, ui.WindowHost } {
+    if i >= d.tabs.len() { return }
+    if i == d.active && !(d.overlay is .Settings) { d.dismiss() }
+    d.tabs[i].unwatch()
+    let slot = r.children.remove(i) ?? return
+    if move slot is .Some(child) { retire(r.retiring, move child) }
+    let _ = d.tabs.remove(i) ?? return
+    d.drag = .None
+    d.mark_tabs()
+    d.changed = true
+    if d.tabs.is_empty() {
+        d.exiting = true
+        return
+    }
+    if i == d.active {
+        d.active = std.num.min(i, d.tabs.len() - 1)
+        d.tabs[d.active].focus(d.focused)
+        d.invalidate_context()
+    } else if i < d.active {
+        d.active -= 1
+    }
+    d.reveal_tab()
+}
+
+fn Runtime.reorder(mut r: Runtime, mut d: Desk, source: u64, target: u64) {
+    if source >= d.tabs.len() || target >= d.tabs.len() || source == target { return }
+    let active = d.tabs[d.active].id
+    let i = source
+    while i != target {
+        let j = if i < target { i + 1 } else { i - 1 }
+        r.children.swap(i, j)
+        d.tabs.swap(i, j)
+        i = j
+    }
+    d.active = d.index(active) ?? 0
+    d.reveal_tab()
+    d.mark_tabs()
+    d.changed = true
+}
+
+fn Runtime.resize(r: Runtime, mut d: Desk) needs { pty.PtySys } fails { Error } {
+    let size = d.size()
+    for i in 0..d.tabs.len() {
+        if d.tabs[i].term.rows() == size.rows && d.tabs[i].term.cols() == size.cols { continue }
+        if r.children[i] is .Some(child) {
+            child.resize(win_size(size)) catch {
+                std.sys.IoError { .. } => fail Error { message: "Cannot resize the terminal." }
+            }
+        }
+        if !resize_tab(mut d.tabs[i], size) { d.notify("The terminal exceeded its reply limit.") }
+    }
+    d.changed = true
+}
+
+priv fn resize_tab(mut t: Tab, size: vt.GridSize) -> bool {
+    t.term.resize(size.rows, size.cols)
+    let events: Vec<vt.Event> = []
+    let result = Received {}
+    collect_events(mut t.term, mut t.out, mut events, mut result)
+    t.dirty = true
+    t.gesture = .None
+    if !t.find.query.is_empty() { t.find.refresh(t.term) }
+    !result.overflow
+}
+
+fn Runtime.cwd(r: Runtime, mut d: Desk, i: u64) needs { std.os.Libc, DirectorySys, std.sys.Clock } {
+    let .Some(child) = r.children[i] else { return }
+    let .Some(path) = child_directory(child.process_id().raw()) else { return }
+    if d.tabs[i].record.cwd == path || !valid_context_path(path) { return }
+    d.visit(path)
+    d.tabs[i].record.cwd = move path
+    if i == d.active { d.invalidate_context() }
+    d.mark_tabs()
+    d.changed = true
+}

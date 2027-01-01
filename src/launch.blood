@@ -1,0 +1,189 @@
+namespace phantom
+
+/// Tab requests select an execution authority. No request carries a command
+/// line or a caller-supplied startup program.
+pub enum NewTabRequest {
+    Shell { profile_id: str = "", cwd: str = "" }
+    Task { project: TrustedProject, id: str }
+    Deploy { graph: DeployGraph, name: str }
+}
+
+pub linear struct Launched {
+    pub child: pty.Pty
+    pub cwd: str
+    pub title: str
+    pub return_to_shell: bool
+}
+
+priv fn add_path_dir(mut dirs: Vec<str>, dir: str, home: str) {
+    let value = if dir.starts_with("~/") && home.starts_with("/") {
+        std.path.join(home, dir[2..dir.len()].clone())
+    } else {
+        dir.clone()
+    }
+    if value.starts_with("/") && !value.contains(":") && !dirs.contains(value) { dirs.push(move value) }
+}
+
+priv fn add_system_paths(mut dirs: Vec<str>, file: str) needs { std.sys.Fs } {
+    let paths = std.sys.Fs.read_regular_bounded(file, 65_536) ?? return
+    let text = paths.to_str() ?? return
+    for path in text.lines() { add_path_dir(mut dirs, path, "") }
+}
+
+priv fn shell_path(home: str) -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let dirs: Vec<str> = []
+    let inherited = std.sys.Env.var("PATH") ?? ""
+    for path in std.path.split_paths(inherited) {
+        // Resolve relative search entries here, before the child changes to a
+        // project directory. Never use that directory to locate spdeploy.
+        if !path.is_empty() && !path.starts_with("/") && !path.starts_with("~/") {
+            if (try std.os.physical_path(".")) is .Ok(parent) {
+                add_path_dir(mut dirs, std.path.join(parent, path), home)
+            }
+        } else {
+            add_path_dir(mut dirs, path, home)
+        }
+    }
+    if std.os.target() is .MacOs {
+        // A Finder launch has a sparse PATH. Read path_helper's data files
+        // directly, without evaluating generated shell code.
+        add_system_paths(mut dirs, "/etc/paths")
+        let extras = std.sys.Fs.list("/etc/paths.d") ?? []
+        for item in extras {
+            if !item.name.starts_with(".") { add_system_paths(mut dirs, "/etc/paths.d/${item.name}") }
+        }
+    }
+    for path in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/local/sbin",
+                 "/usr/bin", "/bin", "/usr/sbin", "/sbin", "~/bin", "~/.cargo/bin", "~/.local/bin"] {
+        add_path_dir(mut dirs, path, home)
+    }
+    std.text.join(dirs, ":")
+}
+
+priv fn terminal_environment(account: Account, path: str) -> pty.EnvPolicy needs { std.sys.Env } {
+    // Clear avoids racing foreign setenv and also drops non-UTF-8 loader
+    // entries which cannot be named by a string-based unset operation.
+    let values = std.sys.Env.vars()
+    values.retain { pair =>
+        match pair.0 {
+            "TERM" | "COLORTERM" | "CLICOLOR" | "LSCOLORS" | "PATH" | "HOME" | "SHELL" | "USER" | "LOGNAME" => false
+            _ => !loader_env_key(pair.0)
+        }
+    }
+    values.push(("TERM", "xterm-256color"))
+    values.push(("COLORTERM", "truecolor"))
+    values.push(("CLICOLOR", "1"))
+    values.push(("LSCOLORS", "ExFxBxDxCxegedabagacad"))
+    values.push(("PATH", path.clone()))
+    values.push(("SHELL", account.shell.clone()))
+    if !account.home.is_empty() { values.push(("HOME", account.home.clone())) }
+    if !account.user.is_empty() {
+        values.push(("USER", account.user.clone()))
+        values.push(("LOGNAME", account.user.clone()))
+    }
+    .Clear(move values)
+}
+
+priv fn resolve_program(program: str, path: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if program.contains("/") { return program.clone() }
+    let patch = std.sys.EnvPatch.new().set("PATH", path) ?? fail Error { message: "Invalid shell search path." }
+    provide { std.sys.Env.Overlay(move patch) } {
+        std.sys.which(program, .BinaryOnly) ?? fail Error { message: "Program not found in the shell search path." }
+    }
+}
+
+priv fn require_plugin(ctx: ContextActionsConfig, id: str) fails { Error } {
+    if ctx.enabled && plugin_index(ctx, id) is .Some(i) && ctx.plugins[i].enabled { return }
+    fail Error { message: "This context action is disabled." }
+}
+
+priv fn project_task(c: AppConfig, project: TrustedProject, id: str) -> TrustedTask
+    needs { std.os.Libc, std.sys.Fs } fails { Error } {
+    require_plugin(c.context_actions, "phantom-manifest")?
+    for stored in c.trusted_projects {
+        if same_project(stored, project) {
+            verify_project(stored)?
+            for task in stored.tasks {
+                if task.id == id { return task.clone() }
+            }
+            fail Error { message: "Unknown project tab." }
+        }
+    }
+    fail Error { message: "Review and trust the project before opening its tabs." }
+}
+
+priv fn append_startup(mut args: Vec<str>, run: ContextRun) fails { Error } {
+    validate_run(run)?
+    // The login shell initializes PATH. Only this constant is shell source.
+    args.push("-lic")
+    args.push(r#"exec /usr/bin/env -- "$@""#)
+    args.push("phantom-task")
+    for key in run.env.keys_view() {
+        let value = run.env.get_view(key) ?? fail Error { message: "Missing task environment value." }
+        args.push("$key=$value")
+    }
+    args.push(run.program.clone())
+    for arg in run.args { args.push(arg.clone()) }
+}
+
+/// The only PTY constructor, shared by restored, ordinary and contextual tabs.
+pub fn spawn_shell(c: AppConfig, request: NewTabRequest, size: pty.WinSize) -> Launched
+    needs { std.os.Libc, DirectorySys, std.sys.Env, std.sys.Fs, pty.PtySys } fails { Error } {
+    validate_config(c)?
+    let index = if request is .Shell { profile_id, .. } {
+        profile_index(c, profile_id)
+    } else {
+        profile_index(c, c.default_shell_profile_id)
+    }
+    let profile = c.shell_profiles[index]
+    let account = login_account()
+    let path = shell_path(account.home)
+    let use_login = profile.command.trim().is_empty()
+    let shell = resolve_program(if use_login { account.shell } else { profile.command }, path)?
+    let args = profile.args.clone()
+    let env = terminal_environment(account, path)
+    let title = ""
+    let startup: Option<ContextRun> = .None
+    let cwd = match request {
+        .Shell { cwd, .. } => {
+            let dir = if !cwd.trim().is_empty() { cwd } else { profile.cwd ?? account.home }
+            canonical_dir(if dir.is_empty() { "." } else { dir })?
+        }
+        .Task { project, id } => {
+            let task = project_task(c, project, id)?
+            title = task.title
+            startup = task.run
+            task.cwd
+        }
+        .Deploy { graph, name } => {
+            require_plugin(c.context_actions, "spdeploy")?
+            // Bind the executable before the final source verification so a
+            // login script cannot redirect the provider by modifying PATH.
+            let executable = resolve_program("spdeploy", path)?
+            let run = deploy_run(graph, name)?
+            run.program = move executable
+            title = "spdeploy: $name"
+            if title.len() > 256 { title = name.clone() }
+            startup = .Some(move run)
+            graph.root
+        }
+    }
+    let return_to_shell = startup.is_some()
+    if startup is .Some(run) {
+        append_startup(mut args, run)?
+    } else if use_login && args.is_empty() {
+        args.push("-l")
+    }
+    let child = pty.Pty.spawn(shell, args, pty.SpawnOptions { cwd: cwd.clone(), size, env: move env }) catch {
+        std.sys.IoError { kind, .. } => {
+            let message = match kind {
+                .NotFound | .NotDir => "Check the shell and working directory in Profiles."
+                .Denied | .NotPermitted | .IsDir => "Check permissions for the shell and working directory."
+                .Invalid => "Check the program and arguments in Profiles."
+                _ => "Couldn’t start the shell. Try again or check Profiles."
+            }
+            fail Error { message }
+        }
+    }
+    Launched { child: move child, cwd: move cwd, title: move title, return_to_shell }
+}

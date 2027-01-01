@@ -1,0 +1,27 @@
+namespace phantom
+
+test "an image suppresses a decorative terminal wash even with a colorful chrome preset" {
+    assert terminal_pane_wash("aurora", "phantom").is_none()
+    assert terminal_pane_wash("aurora", "dragon").is_none()
+    assert terminal_pane_wash("phantom", "none").is_none()
+    let .Some(wash) = terminal_pane_wash("aurora", "none") else {
+        fail Error { message: "Missing Aurora wash" }
+    }
+    for stop in wash { assert stop.a > 0.0 && stop.a <= 0.05 }
+}
+
+test "terminal colors convert sRGB to linear color while preserving selection alpha" {
+    let c = parse_config("""
+        {"ui_theme":"ember","theme":{"bright_red":"#808000","selection":"#00Ff0080"}}
+        """)?
+    let bright = theme_color(c.theme.bright_red)
+    assert bright.r > 0.215 && bright.r < 0.217
+    assert bright.g == bright.r && bright.b == 0.0 && bright.a == 1.0
+    let selection = theme_color(c.theme.selection)
+    assert selection.a > 0.501 && selection.a < 0.503 && selection.g > 0.99
+    let draft = c
+    draft.theme.bright_red = "#80800080"
+    assert (try encode_config(draft)).is_err()
+    draft.theme.bright_red = "#80zz00"
+    assert (try encode_config(draft)).is_err()
+}

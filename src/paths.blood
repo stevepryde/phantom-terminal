@@ -1,0 +1,68 @@
+namespace phantom
+
+// These values are shown in the trust dialog and may also reach the CLI.
+// Reject control characters and bidi overrides before review.
+priv fn context_text(value: str, limit: u64, allow_empty: bool = false) -> bool {
+    if value.len() > limit { return false }
+    let visible = allow_empty
+    for c in value.chars() {
+        if std.text.is_term_hazard(c) { return false }
+        if !std.text.is_whitespace(c) { visible = true }
+    }
+    visible
+}
+
+priv fn valid_context_path(path: str) -> bool {
+    context_text(path, 4096) && path.starts_with("/") && std.path.normalize(path) == path
+}
+
+pub fn canonical_dir(path: str) -> str needs { std.os.Libc, std.sys.Fs } fails { Error } {
+    if !context_text(path, 4096) { fail Error { message: "Invalid directory path." } }
+    let resolved = std.os.physical_path(path) catch {
+        std.os.Errno { .. } => fail Error { message: "Cannot resolve the directory." }
+    }
+    let meta = std.sys.Fs.stat(resolved) catch {
+        std.sys.IoError { .. } => fail Error { message: "Cannot read the directory." }
+    }
+    if !(meta.kind is .Dir) || !valid_context_path(resolved) {
+        fail Error { message: "Expected a directory with a valid path." }
+    }
+    resolved
+}
+
+// The high-level nofollow reader protects only the leaf. Open each ancestor
+// relative to a retained directory descriptor, including the canonical root.
+priv fn read_context_file(path: str, limit: u64) -> Option<str>
+    needs { std.os.Libc, std.sys.Fs } fails { Error } {
+    if !valid_context_path(path) || path == "/" {
+        fail Error { message: "Invalid configuration path." }
+    }
+    let parts = path.split("/")
+    let dir = std.os.DirFd.open_dir("/") catch {
+        std.os.Errno { .. } => fail Error { message: "Cannot open the filesystem root." }
+    }
+    defer dir.close_quiet()
+    let last = parts.len() - 1
+    for i in 1..last {
+        let child = dir.open_dir_at_nofollow(parts[i]) catch {
+            std.os.Errno { .. } => fail Error { message: "Cannot safely open a configuration directory." }
+        }
+        dir.close_quiet()
+        dir = move child
+    }
+    let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC | std.os.O_NONBLOCK
+    let file = dir.open_at_bytes(parts[last], flags, 0) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return .None }
+            fail Error { message: "Cannot safely open the configuration file." }
+        }
+    }
+    defer std.os.close_quiet(move file)
+    let bytes = std.sys.Fs.read_regular_bounded_fd(file, limit) catch {
+        std.sys.IoError { .. } => fail Error { message: "Expected a readable regular file of at most $limit bytes." }
+    }
+    let source = bytes.to_str() catch {
+        std.Malformed { .. } => fail Error { message: "Configuration must contain valid UTF-8." }
+    }
+    .Some(move source)
+}

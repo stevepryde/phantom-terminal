@@ -1,0 +1,409 @@
+namespace phantom
+
+priv const FIND_LIMIT: u64 = 10_000
+priv const FIND_QUERY_BYTES: u64 = 4_096
+
+@derive(Copy, Eq, Show)
+pub enum FindHighlight { None, Match, Active }
+
+/// Half-open cell offsets in absolute buffer order, including both cells of wide glyphs.
+@derive(Copy)
+priv struct FindHit {
+    priv start: u64
+    priv end: u64
+}
+
+/// One entry per ASCII run or multi-byte grapheme. A zero width denotes an ASCII run.
+@derive(Copy)
+priv struct FindRun {
+    priv byte: u64
+    priv cell: u64
+    priv width: u64
+}
+
+priv struct FindLine {
+    priv text: str = ""
+    priv runs: Vec<FindRun> = []
+    priv first: u64 = 0
+    priv last: u64 = 0
+}
+
+priv struct FindScan {
+    priv row: u64 = 0
+    priv limit: u64 = 0
+    priv scope: Option<vt.Selection> = .None
+    priv line: FindLine = FindLine {}
+    priv line_ready: bool = false
+    priv hits: Vec<FindHit> = []
+}
+
+/// Ephemeral state for one interaction. No selection or scrollback text is persisted.
+pub struct Find {
+    pub query: str = ""
+    pub case_sensitive: bool = false
+    pub whole_word: bool = false
+    pub regex: bool = false
+    pub selection_only: bool = false
+    pub invalid: bool = false
+    pub pending: bool = false
+    pub active: u64 = 0
+    priv selection: Option<vt.Selection>
+    priv cols: u64
+    priv alternate: bool
+    priv evicted: u64
+    priv reflow: u64
+    priv hits: Vec<FindHit> = []
+    priv matcher: Option<regex.Matcher> = .None
+    priv scratch: regex.Scratch = regex.Scratch.new()
+    priv scan: FindScan = FindScan {}
+}
+
+priv fn find_screen(t: vt.Terminal) -> view vt.Screen from { t } {
+    if t.is_alt_screen() { t.alt } else { t.primary }
+}
+
+pub fn Find.open(t: vt.Terminal) -> Find {
+    let s = find_screen(t)
+    Find {
+        selection: terminal_selection(t)
+        cols: s.cols
+        alternate: t.is_alt_screen()
+        evicted: s.evicted_rows
+        reflow: s.reflow_gen
+    }
+}
+
+pub fn Find.has_selection(f: Find) -> bool { f.selection.is_some() }
+
+pub fn Find.count(f: Find) -> u64 { f.hits.len() }
+
+pub fn Find.count_label(f: Find) -> str {
+    if f.hits.is_empty() { return "0" }
+    if f.hits.len() == FIND_LIMIT { return "${FIND_LIMIT}+" }
+    "${f.active + 1} of ${f.hits.len()}"
+}
+
+pub fn Find.next(mut f: Find) {
+    if !f.hits.is_empty() { f.active = (f.active + 1) % f.hits.len() }
+}
+
+pub fn Find.previous(mut f: Find) {
+    if f.hits.is_empty() { return }
+    f.active = if f.active == 0 { f.hits.len() - 1 } else { f.active - 1 }
+}
+
+pub fn Find.highlight(f: Find, abs_row: u64, col: u64) -> FindHighlight {
+    if f.hits.is_empty() || col >= f.cols { return .None }
+    let at = abs_row * f.cols + col
+    let i = std.slice.partition_point(f.hits, { hit => hit.end <= at })
+    if i == f.hits.len() || at < f.hits[i].start { return .None }
+    if i == f.active { .Active } else { .Match }
+}
+
+pub fn Find.reveal(f: Find, mut t: vt.Terminal) {
+    if f.hits.is_empty() || t.is_alt_screen() || t.cols() != f.cols { return }
+    let hit = f.hits[f.active]
+    let start = hit.start / f.cols
+    let end = (hit.end - 1) / f.cols
+    let top = t.primary.viewport_abs_row(0)
+    let target = if start < top || end - start >= t.rows() {
+        start
+    } else if end >= top + t.rows() {
+        end + 1 - t.rows()
+    } else {
+        return
+    }
+    t.scroll(.Delta(top.to_i64() - target.to_i64()))
+}
+
+priv fn find_pattern(f: Find) -> str {
+    let pattern = if f.case_sensitive { "" } else { "(?i)" }
+    if f.regex {
+        pattern.push(f.query)
+    } else {
+        for c in f.query.chars() {
+            if c is '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' {
+                pattern.push("\\")
+            }
+            pattern.push_char(c)
+        }
+    }
+    pattern
+}
+
+/// Editing the query cancels any in-progress pass, including unfinished wrapped lines.
+pub fn Find.search(mut f: Find, t: vt.Terminal) {
+    f.active = 0
+    f.hits.clear()
+    f.matcher = .None
+    f.invalid = f.query.len() > FIND_QUERY_BYTES
+    if !f.invalid && !f.query.is_empty() {
+        // The regular-language matcher uses a DFA or Pike VM. Never use the PCRE engine here.
+        f.matcher = (try regex.Matcher.compile(find_pattern(f), regex.CompileOptions {
+            word: f.whole_word
+            budget: .Runtime
+            max_ops: .Some(8192)
+        })).ok()
+        f.invalid = f.matcher.is_none()
+    }
+    f.refresh(t)
+}
+
+/// PTY refreshes reuse the compiled pattern. Keep the previous highlights until the
+/// next pass completes, unless a layout change made the old coordinates invalid.
+pub fn Find.refresh(mut f: Find, t: vt.Terminal) {
+    let s = find_screen(t)
+    if t.is_alt_screen() != f.alternate || s.evicted_rows < f.evicted {
+        f.selection = .None
+        f.hits.clear()
+    } else if s.reflow_gen != f.reflow || s.cols != f.cols {
+        if f.selection.is_some() { f.selection = terminal_selection(t) }
+        f.hits.clear()
+    } else if s.evicted_rows > f.evicted {
+        if f.selection is .Some(sel) {
+            f.selection = vt.selection_evict_before(sel, s.evicted_rows - f.evicted)
+        }
+        f.hits.clear()
+    }
+    f.alternate = t.is_alt_screen()
+    f.evicted = s.evicted_rows
+    f.reflow = s.reflow_gen
+    f.cols = s.cols
+    f.scan = FindScan { limit: s.pages.total_rows }
+    f.pending = f.matcher.is_some() && (!f.selection_only || f.has_selection())
+    if !f.pending {
+        f.hits.clear()
+        f.active = 0
+        return
+    }
+    if f.selection_only && f.selection is .Some(sel) {
+        f.scan.scope = .Some(sel)
+        f.scan.row = sel.anchor.abs_row
+        f.scan.limit = std.num.min(sel.focus.abs_row + 1, f.scan.limit)
+        // An adjoining soft-wrapped row supplies word-boundary context only.
+        if f.whole_word && !(sel.kind is .Block) {
+            if f.scan.row > 0 && s.row_meta(f.scan.row - 1).is_wrapped() { f.scan.row -= 1 }
+            if f.scan.limit < s.pages.total_rows && s.row_meta(sel.focus.abs_row).is_wrapped() {
+                f.scan.limit += 1
+            }
+        }
+    }
+    f.step(t)
+}
+
+/// Yield between physical rows and batches of matches within a long logical line.
+pub fn Find.step(mut f: Find, t: vt.Terminal) {
+    if !f.pending { return }
+    let s = find_screen(t)
+    if t.is_alt_screen() != f.alternate || s.evicted_rows != f.evicted ||
+        s.reflow_gen != f.reflow || s.cols != f.cols || s.pages.total_rows < f.scan.limit {
+        f.refresh(t)
+        return
+    }
+    let .Some(m) = f.matcher.view_of() else { return }
+    let until = std.perf.now_ns() + 2_000_000
+    let stop = std.num.min(f.scan.limit, f.scan.row + 1024)
+    while f.scan.row < stop || f.scan.line_ready {
+        if !f.scan.line_ready {
+            let wrapped = f.scan.line.append(s, f.scan.row, f.scan.scope)
+            f.scan.row += 1
+            f.scan.line_ready = !wrapped || f.scan.row == f.scan.limit
+        }
+        if f.scan.line_ready {
+            if !f.scan.line.collect(m, mut f.scratch, mut f.scan.hits, f.whole_word, until) { return }
+            f.scan.line_ready = false
+            if f.scan.hits.len() == FIND_LIMIT { break }
+        }
+        if std.perf.now_ns() >= until { break }
+    }
+    if f.scan.row >= f.scan.limit || f.scan.hits.len() == FIND_LIMIT {
+        f.hits = std.mem.take(mut f.scan.hits)
+        f.active = std.num.min(f.active, f.hits.len().saturating_sub(1))
+        f.scan = FindScan {}
+        f.pending = false
+    }
+}
+
+/// Reconstruct text from absolute rows, independent of the user's viewport offset.
+/// The terminal keeps VT pages live, with graphemes in each page's own side table.
+priv fn FindLine.append(mut line: FindLine, s: vt.Screen, row: u64, scope: Option<vt.Selection>,
+                        conceal: bool = true) -> bool {
+    let loc = s.pages.locate(row)
+    let page = s.pages.pages[loc.page_id.to_u64()]
+    let meta = s.row_meta(row)
+    let cols = vt.line_size_effective_cols(s.cols, meta.line_size())
+    let wrapped = meta.is_wrapped()
+    let left: u64 = 0
+    let right = cols
+    if scope is .Some(sel) {
+        let block = sel.kind is .Block
+        if block || row == sel.anchor.abs_row { left = sel.anchor.col }
+        if block || row == sel.focus.abs_row { right = sel.focus.col + 1 }
+        if row < sel.anchor.abs_row { left = cols }
+        if row > sel.focus.abs_row { right = 0 }
+        if block { wrapped = false }
+    }
+    let cells = std.buf.view_of<u64>(page.cells)
+    let limit = if wrapped { cols } else { std.num.min(cols, meta.used_cols.to_u64()) }
+    while !wrapped && limit > 0 && vt.Cell.from_raw(cells[loc.cell_off + limit - 1]).is_empty() {
+        limit -= 1
+    }
+    let ascii = false
+    for col in 0..limit {
+        let cell = vt.Cell.from_raw(cells[loc.cell_off + col])
+        let width = cell.width()
+        if width is .WideTail | .WideHead { continue }
+        let byte = line.text.len()
+        if conceal && concealed(page, cell) {
+            line.text.push(" ")
+        } else {
+            match cell.content() {
+                .Scalar(cp) => line.text.push_scalar(cp)
+                .Grapheme(index) => {
+                    for cp in page.graphemes.get(index) { line.text.push_scalar(cp) }
+                }
+                _ => line.text.push(" ")
+            }
+        }
+        let span: u64 = if width is .Wide { 2 } else { 1 }
+        let plain = span == 1 && line.text.len() == byte + 1
+        if !ascii || !plain {
+            line.runs.push(FindRun {
+                byte
+                cell: row * s.cols + col
+                width: if plain { 0 } else { span }
+            })
+        }
+        ascii = plain
+        if col + span <= left { line.first = line.text.len() }
+        if col < right { line.last = line.text.len() }
+    }
+    wrapped
+}
+
+priv fn FindLine.at(line: FindLine, byte: u64) -> FindHit {
+    let i = std.slice.partition_point(line.runs, { run => run.byte <= byte })
+    let run = line.runs[i - 1]
+    if run.width > 0 { return FindHit { start: run.cell, end: run.cell + run.width } }
+    let start = run.cell + (byte - run.byte)
+    FindHit { start, end: start + 1 }
+}
+
+priv fn FindLine.collect(
+    mut line: FindLine, m: regex.Matcher, mut scratch: regex.Scratch,
+    mut hits: Vec<FindHit>, whole_word: bool, until: u64,
+) -> bool {
+    let attempts: u64 = 0
+    while line.first < line.last && hits.len() < FIND_LIMIT {
+        if attempts == 32 {
+            if std.perf.now_ns() >= until { return false }
+            attempts = 0
+        }
+        attempts += 1
+        let .Some(span) = m.find_bytes_at_scratch(line.text[..line.last], line.first, mut scratch) else { break }
+        // Zero-length matches have no cells to highlight. Byte-mode regex flags
+        // must never split a Unicode scalar at either end of a result.
+        if span.lo == span.hi {
+            line.first = span.hi + 1
+            continue
+        }
+        line.first = span.hi
+        if !line.text.is_char_boundary(span.lo) || !line.text.is_char_boundary(span.hi) { continue }
+        // Truncation at a selection's right edge must not manufacture a word boundary.
+        if whole_word && span.hi == line.last && line.last < line.text.len() &&
+            regex.is_word_scalar(std.text.decode_char(line.text, line.last).c) { continue }
+        let start = line.at(span.lo).start
+        let end = line.at(span.hi - 1).end
+        // Different codepoints of a grapheme occupy the same selectable cells.
+        if !hits.is_empty() && hits[hits.len() - 1].end > start { continue }
+        hits.push(FindHit { start, end })
+    }
+    line.text.clear()
+    line.runs.clear()
+    line.first = 0
+    line.last = 0
+    true
+}
+
+/// Resolve a word selection through the VT's own copy semantics. The UTF-8 prefix
+/// ending at the selected word and the word itself give its exact byte bounds.
+priv fn selected_word(s: vt.Screen, point: vt.AbsPoint) -> (u64, u64) {
+    let word = vt.selection_extract_text(s, vt.Selection { anchor: point, focus: point, kind: .Word })
+    let prefix = vt.selection_extract_text(s, vt.Selection {
+        anchor: vt.AbsPoint.new(point.abs_row, 0)
+        focus: point
+        kind: .Word
+    })
+    let line = FindLine {}
+    // Match the VT's unmasked byte offsets before masking any cells.
+    let _ = line.append(s, point.abs_row, .None, false)
+    if word.is_empty() || prefix.len() < word.len() || prefix.len() > line.text.len() {
+        return (point.col, point.col)
+    }
+    let first = line.at(prefix.len() - word.len()).start
+    let last = line.at(prefix.len() - 1).end - 1
+    (first % s.cols, last % s.cols)
+}
+
+priv fn concealed(page: vt.Page, cell: vt.Cell) -> bool {
+    cell.style_id() != 0 && page.styles.get(cell.style_id()).has_attr(vt.ATTR_HIDDEN)
+}
+
+// vt's plain-text extractor includes concealed glyphs. Do not put text that
+// the user could not see in their selection on the system clipboard.
+fn copy_selection(t: vt.Terminal) -> str fails { Error } {
+    let .Some(sel) = terminal_selection(t) else { return "" }
+    let s = find_screen(t)
+    for row in sel.anchor.abs_row..=sel.focus.abs_row {
+        if s.row_meta(row).flags & vt.ROW_STYLED == 0 { continue }
+        let loc = s.pages.locate(row)
+        let page = s.pages.pages[loc.page_id.to_u64()]
+        let cells = std.buf.view_of<u64>(page.cells)
+        let left = if row == sel.anchor.abs_row || sel.kind is .Block { sel.anchor.col } else { 0 }
+        let right = if row == sel.focus.abs_row || sel.kind is .Block { sel.focus.col + 1 } else { s.cols }
+        if left > 0 && vt.Cell.from_raw(cells[loc.cell_off + left]).width() is .WideTail { left -= 1 }
+        for col in left..right {
+            if concealed(page, vt.Cell.from_raw(cells[loc.cell_off + col])) {
+                fail Error { message: "Selection includes hidden text. Nothing was copied." }
+            }
+        }
+    }
+    t.selected_text()
+}
+
+priv fn selection_width(s: vt.Screen, point: vt.AbsPoint) -> vt.CellWidth {
+    let loc = s.pages.locate(point.abs_row)
+    let page = s.pages.pages[loc.page_id.to_u64()]
+    vt.Cell.from_raw(std.buf.get<u64>(page.cells, loc.cell_off + point.col)).width()
+}
+
+/// Ordered inclusive endpoints for both the ordinary selection paint and Find.
+pub fn terminal_selection(t: vt.Terminal) -> Option<vt.Selection> {
+    let .Some(sel) = t.selection() else { return .None }
+    let s = find_screen(t)
+    let (a, b) = sel.ordered()
+    if b.abs_row >= s.pages.total_rows || a.col >= s.cols || b.col >= s.cols { return .None }
+    if sel.kind is .Line {
+        let .Some((lo, hi)) = s.selection_line_range(sel) else { return .None }
+        a = vt.AbsPoint.new(lo, 0)
+        b = vt.AbsPoint.new(hi, s.cols - 1)
+    } else if sel.kind is .Word {
+        let (lo, hi) = selected_word(s, a)
+        a.col = lo
+        if sel.anchor == sel.focus {
+            b.col = hi
+        } else {
+            let (_, end) = selected_word(s, b)
+            b.col = end
+        }
+    } else if sel.kind is .Block {
+        let left = std.num.min(a.col, b.col)
+        b.col = std.num.max(a.col, b.col)
+        a.col = left
+        return .Some(vt.Selection { anchor: a, focus: b, kind: .Block })
+    } else {
+        if a.col > 0 && selection_width(s, a) is .WideTail { a.col -= 1 }
+        if b.col + 1 < s.cols && selection_width(s, b) is .Wide { b.col += 1 }
+    }
+    .Some(vt.Selection { anchor: a, focus: b, kind: .Char })
+}

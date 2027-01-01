@@ -5,7 +5,7 @@
 This spec owns interactive text search across the active terminal tab's
 in-memory buffer. It covers matching, navigation, selection scope, keyboard
 behavior, and the compact find overlay. The repository security model,
-terminal/egui ownership boundary, and general visual rules remain owned by
+terminal/native UI ownership boundary, and general visual rules remain owned by
 [`../AGENTS.md`](../AGENTS.md) and
 [`../ui-design-language.md`](../ui-design-language.md).
 
@@ -46,7 +46,7 @@ terminal/egui ownership boundary, and general visual rules remain owned by
   persisted. Switching tabs or closing the searched tab must close the overlay
   and remove the temporary match highlight from the original tab when it still
   exists.
-- **FIND-009 (confirmed):** The overlay must be a compact, single-row egui
+- **FIND-009 (confirmed):** The overlay must be a compact, single-row native
   surface at the top-right of the terminal pane. It must stay left of an open
   contextual sidebar. With the sidebar closed, it must leave enough right-side
   clearance for the floating sidebar button. It must not reserve terminal grid
@@ -66,10 +66,10 @@ terminal/egui ownership boundary, and general visual rules remain owned by
   Unicode-aware word boundaries. Regex evaluation must be bounded by the
   existing finite in-memory terminal buffer and must not introduce a network
   capability.
-- **FIND-012 (architecture):** Buffer extraction and terminal-coordinate
-  mapping belong to `phantom-emu`; query/options/navigation state and input
-  routing belong to `phantom-app`; the overlay belongs to egui; terminal cells,
-  selection, and scrollbar rendering remain owned by `phantom-gfx`.
+- **FIND-012 (architecture):** `find.blood` maps the active VT screen and
+  retained history to searchable text and back to cells. The window owns
+  interaction state and input routing. Blood UI draws the overlay. The grid
+  and viewport own terminal cells, selection and scrollbar rendering.
 
 ## Acceptance criteria
 
@@ -104,7 +104,7 @@ terminal/egui ownership boundary, and general visual rules remain owned by
   remains in the single row and is announced as a non-interactive result label.
 - **AC-FIND-H:** Verify literal and regex matching across Unicode, wide glyphs,
   wrapped terminal lines, and scrollback boundaries. Run the repository's
-  required formatting, lint, build, test, supply-chain (when installed), and
+  required compiler, lint, build, test, supply-chain (when installed), and
   no-network checks.
 
 ## Design notes
@@ -113,9 +113,8 @@ terminal/egui ownership boundary, and general visual rules remain owned by
   interaction. The active find highlight is separate from the terminal's
   ordinary selection so selection-only remains deterministic and copy behavior
   is not changed by navigation.
-- Active and non-active match state is derived in `phantom-emu` from the app's
-  latest bounded async result set. `phantom-gfx` owns the two clipped paint
-  styles; it does not repeat search or navigation logic.
+- `Find` derives active and non-active match state from bounded, incremental
+  search results. `grid.blood` paints the two clipped highlight styles.
 - The overlay intentionally omits a close button. The compact result count and
   active terminal highlight provide steady-state feedback; `Escape` is the
   close action.

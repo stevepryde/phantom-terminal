@@ -1,0 +1,6 @@
+namespace phantom
+
+/// Short, user-facing message. Never echo terminal data or untrusted project text.
+pub struct Error {
+    pub message: str
+}

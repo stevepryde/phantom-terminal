@@ -1,0 +1,218 @@
+namespace phantom
+
+pub const MAX_DIRECTORY_HISTORY: u64 = 256
+pub const MIN_CONTEXT_SIDEBAR_WIDTH: u64 = 100
+pub const MAX_CONTEXT_SIDEBAR_WIDTH: u64 = 8192
+priv const DIRECTORY_SELECTION_PER_SIGNAL: u64 = 5
+
+@derive(std.Json, std.Eq)
+@std.Json(deny_unknown_fields)
+pub struct ContextActionsConfig {
+    pub enabled: bool = true
+    pub panel_collapsed: bool = false
+    pub sidebar_width: u64 = 260
+    pub plugins: Vec<ContextPluginConfig> = builtin_plugins()
+    pub directory_history: Vec<DirectoryHistoryEntry> = []
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(deny_unknown_fields)
+pub struct ContextPluginConfig {
+    pub id: str
+    pub order: u64 = 0
+    pub enabled: bool = true
+    pub section_collapsed: bool = false
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(deny_unknown_fields)
+pub struct DirectoryHistoryEntry {
+    pub path: str
+    pub visit_count: u64
+    pub last_visited: u64
+}
+
+priv fn builtin_plugins() -> Vec<ContextPluginConfig> {
+    [
+        ContextPluginConfig { id: "recent-directories" },
+        ContextPluginConfig { id: "frequent-commands", order: 50 },
+        ContextPluginConfig { id: "phantom-manifest", order: 100 },
+        ContextPluginConfig { id: "spdeploy", order: 200 },
+    ]
+}
+
+pub fn plugin_index(ctx: ContextActionsConfig, id: str) -> Option<u64> {
+    ctx.plugins.find_index { plugin => plugin.id == id }
+}
+
+priv fn check_plugin_count(ctx: ContextActionsConfig) fails { Error } {
+    if ctx.plugins.len() > 32 { fail Error { message: "Too many sidebar plugins" } }
+}
+
+priv fn migrate_plugins(mut ctx: ContextActionsConfig) fails { Error } {
+    check_plugin_count(ctx)?
+    // Older records have neither an order nor all of today's built-ins.
+    let defaults = builtin_plugins()
+    let unordered = defaults.all { plugin =>
+        if plugin_index(ctx, plugin.id) is .Some(i) { ctx.plugins[i].order == 0 } else { true }
+    }
+    for plugin in defaults {
+        if plugin_index(ctx, plugin.id) is .Some(i) {
+            if unordered { ctx.plugins[i].order = plugin.order }
+        } else {
+            ctx.plugins.push(plugin.clone())
+        }
+    }
+    ctx.plugins.sort_by { a, b => std.Ord.cmp(a.order, b.order) }
+}
+
+priv fn validate_context_actions(ctx: ContextActionsConfig) fails { Error } {
+    if ctx.sidebar_width < MIN_CONTEXT_SIDEBAR_WIDTH || ctx.sidebar_width > MAX_CONTEXT_SIDEBAR_WIDTH {
+        fail Error { message: "Sidebar width must be between 100 and 8192 pixels" }
+    }
+    check_plugin_count(ctx)?
+    let ids = std.BTreeSet.new<str>()
+    let orders = std.BTreeSet.new<u64>()
+    for plugin in ctx.plugins {
+        if plugin.id.is_empty() || plugin.id.len() > 128 {
+            fail Error { message: "Sidebar plugin IDs must contain 1 to 128 bytes" }
+        }
+        for i in 0..plugin.id.len() {
+            let b = plugin.id.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' {
+                fail Error { message: "Invalid sidebar plugin ID" }
+            }
+        }
+        if plugin.order > 10_000 || (plugin.order == 0) != (plugin.id == "recent-directories") {
+            fail Error { message: "Invalid sidebar plugin order" }
+        }
+        if !ids.insert(plugin.id.clone()) || !orders.insert(plugin.order) {
+            fail Error { message: "Sidebar plugin IDs and positions must be unique" }
+        }
+    }
+    if ctx.directory_history.len() > MAX_DIRECTORY_HISTORY {
+        fail Error { message: "Too many directory history entries" }
+    }
+    let paths = std.BTreeSet.new<str>()
+    for entry in ctx.directory_history {
+        validate_history_path(entry.path)?
+        if entry.visit_count == 0 || !paths.insert(entry.path.clone()) {
+            fail Error { message: "Directory history requires unique paths with at least one visit" }
+        }
+    }
+}
+
+priv fn validate_history_path(path: str) fails { Error } {
+    if path.len() > 4096 || !std.path.OsPath.from_str(path).is_absolute() {
+        fail Error { message: "Directory history requires absolute paths up to 4096 bytes" }
+    }
+    for c in path.chars() {
+        let code: u32 = c
+        if code < 32 || (code >= 127 && code <= 159) {
+            fail Error { message: "Directory paths cannot contain control characters" }
+        }
+    }
+}
+
+priv fn compare_recency(a: DirectoryHistoryEntry, b: DirectoryHistoryEntry) -> Ordering {
+    std.Ord.cmp(b.last_visited, a.last_visited)
+        .then(std.Ord.cmp(b.visit_count, a.visit_count))
+        .then_with() { std.text.cmp(a.path, b.path) }
+}
+
+priv fn compare_frequency(a: DirectoryHistoryEntry, b: DirectoryHistoryEntry) -> Ordering {
+    std.Ord.cmp(b.visit_count, a.visit_count).then_with() { compare_recency(a, b) }
+}
+
+/// The caller resolves the canonical path. A backwards clock never makes a
+/// previously recorded directory older.
+pub fn record_directory_visit(mut ctx: ContextActionsConfig, path: str, at: u64) fails { Error } {
+    add_visits(mut ctx, path, at, 1)?
+}
+
+priv fn add_visits(mut ctx: ContextActionsConfig, path: str, at: u64, count: u64) fails { Error } {
+    validate_history_path(path)?
+    for entry in mut ctx.directory_history {
+        if entry.path == path {
+            entry.visit_count = entry.visit_count.saturating_add(count)
+            entry.last_visited = std.num.max(entry.last_visited, at)
+            return
+        }
+    }
+    ctx.directory_history.push(DirectoryHistoryEntry {
+        path: path.clone(), visit_count: count, last_visited: at
+    })
+    if ctx.directory_history.len() > MAX_DIRECTORY_HISTORY {
+        let oldest: u64 = 0
+        for i in 1..ctx.directory_history.len() {
+            if compare_recency(ctx.directory_history[oldest], ctx.directory_history[i]) is .Less {
+                oldest = i
+            }
+        }
+        let _ = ctx.directory_history.remove(oldest) catch {
+            NotFound {} => fail Error { message: "Cannot trim directory history" }
+        }
+    }
+}
+
+/// Rank indices so only the visible entries need owned copies of their paths.
+pub fn selected_directories(ctx: ContextActionsConfig) -> Vec<DirectoryHistoryEntry> {
+    let indices: Vec<u64> = []
+    for i in 0..ctx.directory_history.len() { indices.push(i) }
+    indices.sort_by { i, j => compare_recency(ctx.directory_history[i], ctx.directory_history[j]) }
+    let limit = std.num.min(indices.len(), DIRECTORY_SELECTION_PER_SIGNAL)
+    let selected = indices.slice(0, limit)
+    indices.sort_by { i, j => compare_frequency(ctx.directory_history[i], ctx.directory_history[j]) }
+    for i in 0..limit {
+        if !selected.contains(indices[i]) { selected.push(indices[i]) }
+    }
+    let visible: Vec<DirectoryHistoryEntry> = []
+    for i in selected { visible.push(ctx.directory_history[i].clone()) }
+    visible.sort_by { a, b =>
+        std.text.cmp(std.text.lower(a.path), std.text.lower(b.path))
+            .then_with() { std.text.cmp(a.path, b.path) }
+    }
+    visible
+}
+
+// Multiple windows can observe the same visits. Transfer just our increment
+// since the last successful read. Never overwrite someone else's profile,
+// task approval, keybinding or other user setting.
+fn reconcile_visits(previous: Option<str>, current: Option<str>, mut local: AppConfig) fails { Error } {
+    if previous == current { return }
+    let conflict = Error { message: "Settings changed in another window. Reopen Phantom to use them." }
+    let .Some(raw) = current else { fail conflict }
+    let base = if previous is .Some(json) { parse_config(json)? } else { default_config() }
+    let latest = parse_config(raw)?
+    let visits = std.mem.replace(mut latest.context_actions.directory_history, base.context_actions.directory_history.clone())
+    let size = latest.window_size
+    latest.window_size = base.window_size
+    if latest != base { fail conflict }
+
+    let merged = ContextActionsConfig { directory_history: move visits }
+    let prior = base.context_actions.directory_history
+    for entry in local.context_actions.directory_history {
+        let i = prior.find_index { old => old.path == entry.path }
+        let before = if i is .Some(index) { prior[index].visit_count } else { 0 }
+        if entry.visit_count > before {
+            add_visits(mut merged, entry.path, entry.last_visited, entry.visit_count - before)?
+        }
+    }
+    local.context_actions.directory_history = merged.directory_history
+    if local.window_size == base.window_size { local.window_size = size }
+}
+
+fn save_preferences(mut store: Store, previous: Option<str>, mut local: AppConfig) -> str
+    needs { StoreSys } fails { Error } {
+    store.save_config_if_current(previous, local) catch {
+        Error { message } => {
+            let current = store.load_config()?
+            if previous == current { fail Error { message } }
+            let next = local.clone()
+            reconcile_visits(previous, current, mut next)?
+            let json = store.save_config_if_current(current, next)?
+            local = move next
+            move json
+        }
+    }
+}

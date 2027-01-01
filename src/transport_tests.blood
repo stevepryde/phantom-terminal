@@ -1,0 +1,45 @@
+namespace phantom
+
+test "the terminal answers the foreground process but refuses OSC clipboard requests" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        // A real raw-mode reader would hang on a missing DSR reply or consume the wrong
+        // bytes if the clipboard query were allowed to answer ahead of it.
+        let script = "stty raw -echo; printf '\\033]52;c;?\\007\\033[2;5H\\033[6n'; dd bs=1 count=6 2>/dev/null | od -An -tx1"
+        let child = pty.Pty.spawn("/bin/sh", ["-c", script], pty.SpawnOptions {})?
+        defer { let _ = child.close() }
+        let fd = nonblocking(child)?
+        let t = vt.Terminal.new(8, 50)
+        let out = Outbox {}
+        let p = Pump {}
+        let start = std.perf.now_ns()
+        while std.perf.now_ns() - start < 3_000_000_000 {
+            let received = p.receive(mut child, mut t, mut out, 65_536)?
+            out.flush(mut child)?
+            if received.eof { break }
+            if received.bytes == 0 { let _ = std.os.term_poll(fd, std.os.POLLIN, 50) }
+        }
+        assert t.format_plain(8).replace(" ", "").contains("1b5b323b3552")
+    }
+}
+
+test "a full user queue rejects an entire paste and still admits terminal replies" {
+    let out = Outbox {}
+    let slab = std.bytes.Bytes.zeroed(1_048_570)
+    assert out.send(move slab, .User)
+    let t = vt.Terminal.new(4, 12)
+    t.feed_str("\x1b[?2004h")
+    assert !out.send(t.encode_paste("hello"), .User)
+    let response = std.bytes.Bytes.new()
+    response.push_str("\x1b[1;1R")
+    assert out.send(move response, .Protocol)
+}
+
+test "host key routing respects application cursor mode and shell interrupts" {
+    let t = vt.Terminal.new(4, 12)
+    t.feed_str("\x1b[?1h")
+    assert encode_key(t, .Up, ui.Mods {}, .Press).to_str()? == "\x1bOA"
+    let ctrl = if std.os.target() is .MacOs { ui.Mods { ctrl: true } } else { ui.Mods { cmd: true } }
+    assert encode_key(t, .Char { ch: 'c' }, ctrl, .Press).to_str()? == "\x03"
+    assert encode_key(t, .Tab, ui.Mods {}, .Press).to_str()? == "\t"
+    assert parse_combo("Shift+X").is_none()
+}

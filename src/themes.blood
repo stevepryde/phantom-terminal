@@ -1,0 +1,116 @@
+namespace phantom
+
+/// The terminal palette is independent of the chrome preset.
+@derive(std.Json, std.Eq)
+pub struct Theme {
+    pub background: str = "#0b0b0e"
+    pub foreground: str = "#e6e6e6"
+    pub cursor: str = "#e6e6e6"
+    pub selection: str = "#ffffff24"
+    pub black: str = "#1c1c22"
+    pub red: str = "#ff5c57"
+    pub green: str = "#5af78e"
+    pub yellow: str = "#f3f99d"
+    pub blue: str = "#57c7ff"
+    pub magenta: str = "#ff6ac1"
+    pub cyan: str = "#9aedfe"
+    pub white: str = "#d0d0d0"
+    pub bright_black: str = "#686868"
+    pub bright_red: str = "#ff5c57"
+    pub bright_green: str = "#5af78e"
+    pub bright_yellow: str = "#f3f99d"
+    pub bright_blue: str = "#57c7ff"
+    pub bright_magenta: str = "#ff6ac1"
+    pub bright_cyan: str = "#9aedfe"
+    pub bright_white: str = "#f1f1f0"
+}
+
+priv struct ThemePreset {
+    name: str
+    accent: u32
+    wash: Option<[u32; 3]> = .None
+}
+
+// One ordered table serves the picker, validation and rendering.
+priv const PRESETS: [ThemePreset; 14] = [
+    ThemePreset { name: "phantom", accent: 0xb478ff },
+    ThemePreset { name: "aurora", accent: 0x5af7c0, wash: .Some([0x22d3ee, 0x8b5cf6, 0x14b8a6]) },
+    ThemePreset { name: "ember", accent: 0xff7a45, wash: .Some([0xef4444, 0xf97316, 0x8b5cf6]) },
+    ThemePreset { name: "cobalt", accent: 0x3b82f6, wash: .Some([0x3b82f6, 0x14b8a6, 0x4f46e5]) },
+    ThemePreset { name: "verdant", accent: 0x4ade80, wash: .Some([0x22c55e, 0x06b6d4, 0xca8a04]) },
+    ThemePreset { name: "violet", accent: 0x8b5cf6, wash: .Some([0x8b5cf6, 0xd946ef, 0x4f46e5]) },
+    ThemePreset { name: "amethyst", accent: 0xc084fc, wash: .Some([0xc084fc, 0xf472b6, 0x60a5fa]) },
+    ThemePreset { name: "ultraviolet", accent: 0xa855f7, wash: .Some([0xa855f7, 0x3b82f6, 0xd946ef]) },
+    ThemePreset { name: "sapphire", accent: 0x2563eb, wash: .Some([0x2563eb, 0x06b6d4, 0x4f46e5]) },
+    ThemePreset { name: "glacier", accent: 0x7dd3fc, wash: .Some([0x7dd3fc, 0xbae6fd, 0x60a5fa]) },
+    ThemePreset { name: "lagoon", accent: 0x22d3ee, wash: .Some([0x22d3ee, 0x14b8a6, 0x22c55e]) },
+    ThemePreset { name: "emerald", accent: 0x10b981, wash: .Some([0x10b981, 0x0d9488, 0x84cc16]) },
+    ThemePreset { name: "jade", accent: 0x34d399, wash: .Some([0x34d399, 0x14b8a6, 0xeab308]) },
+    ThemePreset { name: "silver", accent: 0xcbd5e1, wash: .Some([0x94a3b8, 0xcbd5e1, 0x60a5fa]) },
+]
+
+pub fn ui_themes() -> Vec<str> {
+    let names: Vec<str> = []
+    for preset in PRESETS { names.push(preset.name.clone()) }
+    names
+}
+
+pub fn ui_theme_accent(name: str) -> ui.Color {
+    for preset in PRESETS {
+        if name == preset.name { return ui.Color.from_rgb(preset.accent, 1.0) }
+    }
+    ui.Color.from_rgb(PRESETS[0].accent, 1.0)
+}
+
+pub fn terminal_pane_wash(name: str, background: str) -> Option<[ui.Color; 4]> {
+    if background != "none" { return .None }
+    for preset in PRESETS {
+        if preset.name != name { continue }
+        let .Some(rgb) = preset.wash else { return .None }
+        return .Some([
+            ui.Color.from_rgb(rgb[0], 12.0 / 255.0),
+            ui.Color.from_rgb(rgb[1], 9.0 / 255.0),
+            ui.Color.from_rgb(rgb[2], 11.0 / 255.0),
+            ui.Color.from_rgb(rgb[0], 7.0 / 255.0),
+        ])
+    }
+    .None
+}
+
+priv fn parse_theme_color(hex: str) -> Option<ui.Color> {
+    if (hex.len() != 7 && hex.len() != 9) || !hex.starts_with("#") { return .None }
+    let rgba: [u8; 4] = [0, 0, 0, 255]
+    std.enc.hex_decode(hex[1..], mut rgba) catch { std.Malformed { .. } => return .None }
+    .Some(ui.Color.srgb(rgba[0], rgba[1], rgba[2], rgba[3].to_f32() / 255.0))
+}
+
+pub fn theme_color(hex: str) -> ui.Color {
+    parse_theme_color(hex) ?? ui.Color.clear()
+}
+
+/// The settings editor shows special colors before the two ANSI banks.
+pub fn theme_hexes(t: Theme) -> [str; 20] {
+    [
+        t.background.clone(), t.foreground.clone(), t.cursor.clone(), t.selection.clone(),
+        t.black.clone(), t.red.clone(), t.green.clone(), t.yellow.clone(),
+        t.blue.clone(), t.magenta.clone(), t.cyan.clone(), t.white.clone(),
+        t.bright_black.clone(), t.bright_red.clone(), t.bright_green.clone(), t.bright_yellow.clone(),
+        t.bright_blue.clone(), t.bright_magenta.clone(), t.bright_cyan.clone(), t.bright_white.clone(),
+    ]
+}
+
+priv fn validate_rgb(hex: str) fails { Error } {
+    if hex.len() != 7 || parse_theme_color(hex).is_none() {
+        fail Error { message: "Terminal colors must use #RRGGBB" }
+    }
+}
+
+priv fn validate_theme(theme: Theme) fails { Error } {
+    let hex = theme_hexes(theme)
+    for i in 0..20 {
+        if i != 3 { validate_rgb(hex[i])? }
+    }
+    if parse_theme_color(theme.selection).is_none() {
+        fail Error { message: "Selection color must use #RRGGBB or #RRGGBBAA" }
+    }
+}

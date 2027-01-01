@@ -1,0 +1,316 @@
+namespace phantom
+
+const INK: u32 = 0xececf1
+const SUBTLE: u32 = 0xaaaab8
+const BLUE: u32 = 0x65cfff
+const DANGER: u32 = 0xff9f94
+
+fn fixed(pt: f32) -> ui.Sizing { ui.Sizing.fixed(std.num.max(0.0, pt)) }
+fn color(rgb: u32, a: f32 = 1.0) -> ui.Color { ui.Color.from_rgb(rgb, a) }
+
+fn label_style(mut v: ui.View<Msg>, size: f32, ink: u32 = INK, face: u8 = ui.FACE_REGULAR) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color(ink)), font: ui.Font.sized(size, face) })
+}
+
+fn rule(mut v: ui.View<Msg>, key: str, vertical: bool = false) {
+    let style = v.style(ui.Style { bg: .Some(color(0xffffff, 0.036)) })
+    v.rect(key, ui.Box { w: if vertical { fixed(1.0) } else { .Fill },
+                        h: if vertical { .Fill } else { fixed(1.0) }, style })
+    v.decorative()
+}
+
+fn interactive(active: bool = false) -> ui.Style {
+    ui.Style {
+        bg: .Some(if active { color(0x4cbcff, 0.16) } else { ui.Color.clear() }),
+        hover_bg: .Some(if active { color(0x4cbcff, 0.25) } else { color(0xffffff, 0.035) }),
+        pressed_bg: .Some(color(0x4cbcff, 0.22)), radius: 4.0,
+        border_w: 1.0, border: .Some(if active { color(BLUE, 0.45) } else { ui.Color.clear() }),
+        pressed_border: .Some(color(BLUE, 0.7))
+    }
+}
+
+// Linux's symbol table substitutes a dot or an empty square for these
+// controls. Draw their small outlines with native Blood canvas strokes.
+priv fn outline(mut c: ui.canvas.Ctx, st: ui.canvas.StrokeStyle, size: f32, points: [(u64, u64)]) {
+    let previous = ui.canvas.Pt.new(0.0, 0.0)
+    for i in 0..points.len() {
+        let (x, y) = points[i]
+        let next = ui.canvas.Pt.new(2.0 + x.to_f32() * size / 12.0, 2.0 + y.to_f32() * size / 12.0)
+        if i != 0 { c.line(previous, next, st) }
+        previous = next
+    }
+}
+
+fn symbol(mut v: ui.View<Msg>, name: str, size: f32, ink: ui.Color) {
+    if std.os.target() is .Linux && (name == "sidebar.right" || name == "folder" ||
+       name == "chevron.up.chevron.down" || name == "selection.pin.in.out" ||
+       name == "eye.slash") {
+        v.canvas_static("glyph", ui.Size.new(size + 4.0, size + 4.0)) { mut c =>
+            let st = ui.canvas.StrokeStyle { width: 1.25, ink }
+            match name {
+                "sidebar.right" => {
+                    outline(mut c, st, size, [(0,1),(12,1),(12,11),(0,11),(0,1)])
+                    outline(mut c, st, size, [(8,1),(8,11)])
+                }
+                "folder" => {
+                    outline(mut c, st, size, [(0,10),(0,1),(5,1),(7,3),(12,3),(12,10),(0,10)])
+                    outline(mut c, st, size, [(0,4),(12,4)])
+                }
+                "selection.pin.in.out" => {
+                    outline(mut c, st, size, [(0,3),(9,3),(9,12)])
+                    outline(mut c, st, size, [(3,0),(3,9),(12,9)])
+                }
+                "eye.slash" => {
+                    outline(mut c, st, size, [(0,6),(4,2),(8,2),(12,6),(8,10),(4,10),(0,6)])
+                    outline(mut c, st, size, [(0,0),(12,12)])
+                }
+                _ => {
+                    outline(mut c, st, size, [(2,4),(6,0),(10,4)])
+                    outline(mut c, st, size, [(2,8),(6,12),(10,8)])
+                }
+            }
+        }
+    } else {
+        v.system_symbol("glyph", name, size + 4.0, size, 1, .Color { color: ink })
+    }
+    v.decorative()
+}
+
+@derive(Copy)
+enum IconState { Normal, Selected, Disabled }
+
+fn available(enabled: bool) -> IconState { if enabled { .Normal } else { .Disabled } }
+
+fn icon(mut v: ui.View<Msg>, key: str, name: str, label: str, move msg: Msg,
+        side: f32 = 30.0, size: f32 = 13.0, state: IconState = .Normal) {
+    let active = state is .Selected
+    let enabled = !(state is .Disabled)
+    let hot = v.is_hovered(v.scope_id().child(key))
+    let style = v.style(if enabled { interactive(active) } else { ui.Style {} })
+    let ink = if !enabled { color(SUBTLE, 0.37) } else if hot || active { color(BLUE) } else { color(0xc1c1cd) }
+    v.row(key, ui.Box { w: fixed(side), h: fixed(side), style, align: .Center, justify: .Center }) { mut v =>
+        if enabled {
+            v.on_click(move msg)
+            v.cursor(.Pointer)
+        }
+        v.describe_label(label)
+        symbol(mut v, name, size, ink)
+    }
+}
+
+fn short_label(value: str, columns: u64, tail: bool = false) -> str {
+    if columns == 0 { return "" }
+    if std.text.str_width(value) <= columns { return value.clone() }
+    let start: u64 = 0
+    let end = value.len()
+    let width: u64 = 1
+    if tail {
+        while end > 0 {
+            let before = std.text.prev_grapheme(value, end)
+            width += std.text.str_width_range(value, before, end)
+            if width > columns { break }
+            end = before
+        }
+        let result = "…"
+        result.push(value[end..value.len()])
+        result
+    } else {
+        while start < end {
+            let next = std.text.next_grapheme(value, start)
+            width += std.text.str_width_range(value, start, next)
+            if width > columns { break }
+            start = next
+        }
+        let result = value[0..start].clone()
+        result.push("…")
+        result
+    }
+}
+
+fn column_count(width: f32, size: f32) -> u64 {
+    (std.num.max(0.0, width) / (size * 0.63)).to_u64()
+}
+
+fn splitter(mut v: ui.View<Msg>, right: bool, width: f32, maximum: f32) {
+    let style = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(color(BLUE, 0.24)), pressed_bg: .Some(color(BLUE, 0.38))
+    })
+    v.row("divider", ui.Box { w: fixed(SPLIT), h: .Fill, justify: .Center, style }) { mut v =>
+        v.on_click(.Nudge { right, delta: 0 })
+        v.describe_label(if right { "Context sidebar width" } else { "Tab sidebar width" })
+        v.describe_range(width, if right { 100.0 } else { 144.0 }, maximum, true)
+        v.cursor(.ResizeEW)
+        for shift in [false, true] {
+            let step: i64 = if shift { 32 } else { 8 }
+            v.on_key(.Left, ui.Mods { shift }, .Nudge { right, delta: -step })
+            v.on_key(.Right, ui.Mods { shift }, .Nudge { right, delta: step })
+        }
+        v.on_drag { event => .Some(.Resize { right, event }) }
+        rule(mut v, "edge", true)
+    }
+}
+
+priv fn Desk.chrome(d: Desk, mut v: ui.View<Msg>) -> ui.StyleId {
+    let accent = ui_theme_accent(d.config.ui_theme)
+    let top = ui.Color.mix_srgb(color(0x17171e), accent, 0.105)
+    let bottom = ui.Color.mix_srgb(color(0x101015), accent, 0.035)
+    v.style(ui.Style { bg: .Some(bottom), gradient: .Some(ui.Gradient { r#from: top, to: bottom, vertical: true }) })
+}
+
+@derive(Copy)
+struct Strip {
+    width: f32
+    height: f32
+    count: u64
+    overflow: bool
+    start: f32
+    inset: f32
+}
+
+fn Desk.strip(d: Desk) -> Strip {
+    let custom = d.custom_chrome()
+    let start = if custom { d.left_inset } else { 0.0 }
+    let inset = if custom { d.top() * 0.30 } else { 0.0 }
+    let height = if custom { d.top() - inset } else { BAR }
+    let spare: f32 = if d.remember { 88.0 } else { 116.0 }
+    let room = std.num.max(104.0, d.width - start - spare - d.right_inset)
+    let n = std.num.max(1, d.tabs.len())
+    let overflow = room / n.to_f32() < 106.0
+    let available = if overflow { room - 56.0 } else { room }
+    let count = std.num.max(1, std.num.min(n, (available / 106.0).to_u64()))
+    let width = std.num.min(198.0, available / count.to_f32())
+    Strip { width, height, count, overflow, start, inset }
+}
+
+fn Desk.reveal_tab(mut d: Desk) {
+    d.reveal_row = d.vertical() || d.overlay is .Palette
+    if d.vertical() { return }
+    let n = d.strip().count
+    if d.active < d.first { d.first = d.active }
+    else if d.active >= d.first + n { d.first = d.active + 1 - n }
+    d.first = std.num.min(d.first, d.tabs.len().saturating_sub(n))
+}
+
+// Reveal the keyboard selection only when it or the available space changes.
+// Otherwise users must be able to scroll away without snapping back.
+fn show_active_row(d: Desk, mut scene: ui.Scene<Msg>) -> bool {
+    let (list, item) = if d.overlay is .Palette(p) {
+        (ui.key("root").child("modal").child("center").child("dialog").child("results"), "choice-${p.index}")
+    } else if d.vertical() {
+        (ui.key("root").child("shell").child("body").child("rail").child("list"), "tab-${d.tabs[d.active].id}")
+    } else { return false }
+    let area = scene.rect_of(list) ?? return false
+    let row = scene.rect_of(list.child(item)) ?? return false
+    let delta = if row.y < area.y { row.y - area.y } else { std.num.max(0.0, row.y + row.h - area.y - area.h) }
+    if delta == 0.0 { return false }
+    let target = scene.scroll_of(list) + delta
+    scene.set_host_scroll(list, target, .Settled, std.perf.now_ns())
+}
+
+priv fn tab_button(d: Desk, i: u64, width: f32, height: f32, mut v: ui.View<Msg>) {
+    let tab = d.tabs[i]
+    let id = tab.id
+    let vertical = d.vertical()
+    let active = d.active == i
+    let accent = ui_theme_accent(d.config.ui_theme)
+    let source = d.drag is .Some(move_tab) && move_tab.id == id
+    let target = d.drag is .Some(other) && other.target == i && other.id != id
+    let hot = d.drag.is_none() && v.hover_within(v.scope_id().child("tab-$id"))
+    let title = tab.name()
+    let ink = if active || hot { INK } else { SUBTLE }
+    let base = v.style(ui.Style {
+        bg: .Some(if hot { color(0xffffff, 0.032) } else { ui.Color.clear() }),
+        border_w: if source { 1.0 } else { 0.0 }, border: .Some(accent), clip_children: true
+    })
+    v.stack("tab-$id", ui.Box { w: fixed(width), h: fixed(height), style: base }) { mut v =>
+        v.row("actions", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { right: 3.0 } }) { mut v =>
+            let hit = v.style(ui.Style { pressed_bg: .Some(accent.with_alpha(0.14)) })
+            v.row("body", ui.Box { h: .Fill, style: hit, align: .Center, pad: ui.Insets { left: 12.0 } }) { mut v =>
+                v.on_click(.Do(.Select(id)))
+                v.cursor(.Pointer)
+                v.describe_label(title)
+                v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                v.on_drag { event => .Some(.DragTab { id, event }) }
+                if tab.attention {
+                    let dot = v.style(ui.Style { bg: .Some(accent), radius: 3.0 })
+                    v.rect("unread", ui.Box { w: fixed(6.0), h: fixed(6.0), style: dot })
+                    v.spacer("gap", fixed(6.0), fixed(1.0))
+                }
+                let capacity = column_count(width - (if tab.attention { 56.0 } else { 44.0 }), 13.0)
+                let name = short_label(title, capacity)
+                v.text_box("title", name, .Fill, fixed(20.0), label_style(mut v, 13.0, ink, ui.FACE_MEDIUM))
+            }
+            icon(mut v, "close", "xmark", "Close $title", .Close(id), 23.0, 10.0)
+        }
+        let div = v.style(ui.Style { bg: .Some(color(0xffffff, 0.038)) })
+        let line = v.style(ui.Style { bg: .Some(accent) })
+        v.col("lines", ui.Box { h: .Fill, align: .End, justify: .End }) { mut v =>
+            if vertical {
+                if active { v.rect("accent", ui.Box { w: fixed(2.0), h: .Fill, style: line }) }
+                v.rect("separator", ui.Box { h: fixed(1.0), style: div })
+            } else {
+                v.rect("separator", ui.Box { h: .Fill, w: fixed(1.0), style: div })
+                if active { v.rect("accent", ui.Box { h: fixed(2.0), style: line }) }
+            }
+        }
+        if target {
+            let after = d.drag is .Some(moving) && (d.index(moving.id) ?? i) < i
+            let edge: ui.Justify = if after { .End } else { .Start }
+            if vertical {
+                v.col("drop", ui.Box { h: .Fill, justify: edge }) { mut v =>
+                    v.rect("mark", ui.Box { h: fixed(2.0), style: line })
+                }
+            } else {
+                v.row("drop", ui.Box { h: .Fill, justify: edge }) { mut v =>
+                    v.rect("mark", ui.Box { w: fixed(2.0), h: .Fill, style: line })
+                }
+            }
+        }
+    }
+}
+
+priv fn tools_row(d: Desk, mut v: ui.View<Msg>, height: f32) {
+    icon(mut v, "new", "plus", "New tab", .Do(.Shortcut(.Configured(.NewTab))), std.num.min(height, 34.0), 14.0)
+    let gap = v.style(ui.Style { bg: .Some(color(0x000000, if d.custom_chrome() { 0.19 } else { 0.0 })) })
+    v.rect("drag-area", ui.Box { h: .Fill, style: gap })
+    if !d.remember {
+        symbol(mut v, "eye.slash", 12.0, color(SUBTLE))
+        v.describe_label("Temporary window")
+    }
+    icon(mut v, "settings", "gearshape", "Settings", .Do(.Shortcut(.Configured(.ToggleSettings))), std.num.min(height, 34.0), 15.0)
+}
+
+fn draw_tabs(d: Desk, mut v: ui.View<Msg>) {
+    let s = d.strip()
+    let custom = d.custom_chrome()
+    let bar = d.chrome(mut v)
+    if (!custom || d.vertical()) && d.top_inset > 0.0 {
+        v.row("native", ui.Box { h: fixed(d.top_inset), align: .Center, justify: .Center, style: bar }) { mut v =>
+            v.text("title", "Phantom Terminal", label_style(mut v, 12.0, SUBTLE, ui.FACE_MEDIUM))
+        }
+    }
+    if d.vertical() { return }
+    let pad = ui.Insets { left: s.start, top: s.inset, right: d.right_inset + 5.0 }
+    v.row("tabs", ui.Box { h: fixed(s.height + s.inset), align: .Center, style: bar, pad }) { mut v =>
+        let first = std.num.min(d.first, d.tabs.len().saturating_sub(s.count))
+        if s.overflow { icon(mut v, "back", "chevron.left", "Earlier tabs", .PageTabs(-1), 26.0, 11.0, available(first > 0)) }
+        for i in first..std.num.min(d.tabs.len(), first + s.count) { tab_button(d, i, s.width, s.height, mut v) }
+        if s.overflow {
+            icon(mut v, "next", "chevron.right", "Later tabs", .PageTabs(1), 26.0, 11.0, available(first + s.count < d.tabs.len()))
+        }
+        tools_row(d, mut v, s.height)
+    }
+}
+
+fn tab_rail(d: Desk, mut v: ui.View<Msg>) {
+    let rail = d.chrome(mut v)
+    let width = d.left() - SPLIT
+    v.col("rail", ui.Box { w: fixed(width), h: .Fill, style: rail }) { mut v =>
+        v.row("tools", ui.Box { h: fixed(BAR), align: .Center }.with_pad_xy(4.0, 0.0)) { mut v => tools_row(d, mut v, BAR) }
+        rule(mut v, "line")
+        v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+            for i in 0..d.tabs.len() { tab_button(d, i, width, 38.0, mut v) }
+        }
+    }
+    splitter(mut v, false, d.left(), 360.0)
+}

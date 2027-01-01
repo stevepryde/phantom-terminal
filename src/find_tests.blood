@@ -1,0 +1,250 @@
+namespace phantom
+
+priv fn finish_find(mut f: Find, t: vt.Terminal) {
+    while f.pending { f.step(t) }
+}
+
+priv fn find_all(mut f: Find, t: vt.Terminal, query: str) {
+    f.query = query.clone()
+    f.search(t)
+    finish_find(mut f, t)
+}
+
+test "find treats metacharacters literally and folds Unicode case independently of word boundaries" {
+    let t = vt.Terminal.new(3, 40)
+    t.feed_str("café caféine CAFÉ 雪café\r\na.*b axb")
+    let f = Find.open(t)
+    find_all(mut f, t, "a.*b")
+    assert f.count() == 1
+    assert f.highlight(1, 3) == .Active && f.highlight(1, 5) == .None
+    find_all(mut f, t, "café")
+    assert f.count() == 4
+    f.whole_word = true
+    find_all(mut f, t, "café")
+    assert f.count() == 2
+    assert f.highlight(0, 5) == .None
+    assert f.highlight(0, 13) == .Match
+    f.case_sensitive = true
+    find_all(mut f, t, "café")
+    assert f.count() == 1
+    assert f.highlight(0, 13) == .None
+}
+
+test "find maps wide and combining glyphs across a soft wrap but never joins hard lines" {
+    let t = vt.Terminal.new(2, 5)
+    t.feed_str("abc世界z\r\nnext\r\ntail")
+    let f = Find.open(t)
+    find_all(mut f, t, "c世界")
+    assert f.count() == 1
+    assert f.highlight(0, 1) == .None
+    for col in 2..5 { assert f.highlight(0, col) == .Active }
+    assert f.highlight(1, 0) == .Active && f.highlight(1, 1) == .Active
+    assert f.highlight(1, 2) == .None
+    f.reveal(mut t)
+    assert t.row_text(0) == "abc世"
+    f.regex = true
+    find_all(mut f, t, "c.界")
+    assert f.highlight(1, 1) == .Active
+    find_all(mut f, t, "znext")
+    assert f.count() == 0
+    t.scroll(.Bottom)
+    t.feed_str("\r\ne\u{301}x")
+    find_all(mut f, t, "\u{301}x")
+    assert f.highlight(t.total_rows() - 1, 0) == .Active
+    assert f.highlight(t.total_rows() - 1, 1) == .Active
+    assert f.highlight(t.total_rows() - 1, 2) == .None
+}
+
+test "find navigates in buffer order and scrolls with no changes to ordinary selection" {
+    let t = vt.Terminal.new(2, 12)
+    t.feed_str("hit one\r\nother\r\nhit two\r\nhit three")
+    t.set_selection(vt.Selection { anchor: vt.AbsPoint.new(2, 0), focus: vt.AbsPoint.new(2, 6), kind: .Char })
+    let f = Find.open(t)
+    find_all(mut f, t, "HIT")
+    f.reveal(mut t)
+    assert f.count_label() == "1 of 3" && t.row_text(0) == "hit one"
+    f.previous()
+    f.reveal(mut t)
+    assert f.count_label() == "3 of 3" && t.row_text(1) == "hit three"
+    assert f.highlight(2, 1) == .Match && f.highlight(3, 1) == .Active
+    f.next()
+    f.reveal(mut t)
+    assert t.row_text(0) == "hit one"
+    f.next()
+    f.reveal(mut t)
+    assert f.count_label() == "2 of 3" && t.row_text(1) == "hit two"
+    assert t.selected_text() == "hit two"
+    t.feed_str("\r\nhit four")
+    f.refresh(t)
+    finish_find(mut f, t)
+    assert f.count_label() == "2 of 4"
+    assert t.selected_text() == "hit two"
+}
+
+test "find restricts search to the selection captured when opening" {
+    let t = vt.Terminal.new(3, 25)
+    t.feed_str("target target target")
+    let empty = Find.open(t)
+    t.set_selection(vt.Selection { anchor: vt.AbsPoint.new(0, 12), focus: vt.AbsPoint.new(0, 7), kind: .Char })
+    let f = Find.open(t)
+    t.set_selection(vt.Selection { anchor: vt.AbsPoint.new(0, 14), focus: vt.AbsPoint.new(0, 19), kind: .Char })
+    f.selection_only = true
+    find_all(mut f, t, "target")
+    assert f.count() == 1
+    assert f.highlight(0, 0) == .None && f.highlight(0, 7) == .Active
+    assert f.highlight(0, 14) == .None
+    empty.selection_only = true
+    find_all(mut empty, t, "target")
+    assert empty.count() == 0
+    assert !empty.has_selection()
+}
+
+test "selection-only search follows reflow and expires when its scrollback is discarded" {
+    let t = vt.Terminal.new(2, 16)
+    t.feed_str("line target")
+    t.set_selection(vt.Selection { anchor: vt.AbsPoint.new(0, 5), focus: vt.AbsPoint.new(0, 10), kind: .Char })
+    let f = Find.open(t)
+    f.selection_only = true
+    find_all(mut f, t, "target")
+    t.resize(2, 8)
+    f.refresh(t)
+    finish_find(mut f, t)
+    assert t.selected_text() == "target"
+    assert f.count() == 1 && f.highlight(1, 2) == .Active
+    t.feed_str("\r\nnew\r\ntarget")
+    t.clear_scrollback()
+    f.refresh(t)
+    finish_find(mut f, t)
+    assert !f.has_selection() && f.count() == 0
+    f.selection_only = false
+    find_all(mut f, t, "target")
+    assert f.count() == 1 && f.highlight(1, 0) == .Active
+}
+
+test "selecting either cell of a wide glyph paints and searches the same text as copy" {
+    let t = vt.Terminal.new(2, 12)
+    t.feed_str("a界b界")
+    for col in 1..3 {
+        let point = vt.AbsPoint.new(0, col)
+        t.set_selection(vt.Selection { anchor: point, focus: point, kind: .Char })
+        let f = Find.open(t)
+        f.selection_only = true
+        find_all(mut f, t, t.selected_text())
+        assert f.count() == 1
+        assert f.highlight(0, 1) == .Active && f.highlight(0, 2) == .Active
+        let sel = terminal_selection(t).get()?
+        assert sel.anchor.col == 1 && sel.focus.col == 2
+    }
+}
+
+test "find uses the active screen and cannot carry a selection into an alternate buffer" {
+    let t = vt.Terminal.new(2, 15)
+    t.feed_str("primary")
+    t.set_selection(vt.Selection { anchor: vt.AbsPoint.new(0, 0), focus: vt.AbsPoint.new(0, 6), kind: .Char })
+    let f = Find.open(t)
+    t.feed_str("\x1b[?1049h\x1b[Hsecondary")
+    find_all(mut f, t, "primary")
+    assert f.count() == 0 && !f.has_selection()
+    find_all(mut f, t, "secondary")
+    assert f.highlight(0, 8) == .Active
+    t.feed_str("\x1b[?1049l")
+    f.refresh(t)
+    finish_find(mut f, t)
+    assert f.count() == 0
+}
+
+test "a selection edge inside a wrapped word does not create a word boundary" {
+    let t = vt.Terminal.new(3, 5)
+    t.feed_str("écolettes")
+    t.set_selection(vt.Selection { anchor: vt.AbsPoint.new(0, 0), focus: vt.AbsPoint.new(0, 4), kind: .Char })
+    let f = Find.open(t)
+    f.selection_only = true
+    find_all(mut f, t, "école")
+    assert f.count() == 1
+    f.whole_word = true
+    find_all(mut f, t, "école")
+    assert f.count() == 0
+    t.set_selection(vt.Selection { anchor: vt.AbsPoint.new(1, 0), focus: vt.AbsPoint.new(1, 3), kind: .Char })
+    let g = Find.open(t)
+    g.selection_only = true
+    g.whole_word = true
+    find_all(mut g, t, "ttes")
+    assert g.count() == 0
+}
+
+test "word and line selection extents follow VT copy semantics including soft wraps" {
+    let t = vt.Terminal.new(3, 10)
+    t.feed_str("世界 hello there\r\nhello")
+    t.set_selection(vt.Selection { anchor: vt.AbsPoint.new(0, 7), focus: vt.AbsPoint.new(0, 7), kind: .Word })
+    let f = Find.open(t)
+    f.selection_only = true
+    find_all(mut f, t, "hello")
+    assert f.count() == 1 && f.highlight(0, 5) == .Active
+    assert t.selected_text() == "hello"
+    t.set_selection(vt.Selection { anchor: vt.AbsPoint.new(1, 2), focus: vt.AbsPoint.new(1, 2), kind: .Line })
+    let line = Find.open(t)
+    line.selection_only = true
+    find_all(mut line, t, "hello there")
+    assert line.count() == 1
+    assert line.highlight(0, 5) == .Active && line.highlight(1, 5) == .Active
+    assert line.highlight(2, 1) == .None
+}
+
+test "regex toggles constrain matches and invalid or empty queries remove navigable results" {
+    let t = vt.Terminal.new(3, 40)
+    t.feed_str("Item-20 item-33 item-55a [")
+    let f = Find.open(t)
+    f.regex = true
+    f.whole_word = true
+    find_all(mut f, t, r"item-\d+")
+    assert f.count() == 2 && f.highlight(0, 17) == .None
+    f.case_sensitive = true
+    find_all(mut f, t, r"item-\d+")
+    assert f.count() == 1 && f.highlight(0, 8) == .Active
+    find_all(mut f, t, "[")
+    f.previous()
+    f.next()
+    assert f.invalid && f.query == "["
+    assert f.count_label() == "0" && f.highlight(0, 8) == .None
+    find_all(mut f, t, "")
+    assert !f.invalid && f.count() == 0
+    find_all(mut f, t, r"\b")
+    assert !f.invalid && f.count() == 0
+    find_all(mut f, t, std.text.repeat("z", 4097))
+    assert f.invalid && f.count() == 0
+}
+
+test "find caps frequent matches and replaces a pending query across long wrapped output" {
+    let t = vt.Terminal.new(3, 10)
+    t.feed_str(std.text.repeat("x", 13_000))
+    t.feed_str("END")
+    let f = Find.open(t)
+    f.query = "missing"
+    f.search(t)
+    assert f.pending
+    find_all(mut f, t, "x")
+    assert f.count_label() == "10000+"
+    f.previous()
+    assert f.highlight(999, 9) == .Active && f.highlight(1000, 0) == .None
+    find_all(mut f, t, "xxxend")
+    assert f.count() == 1
+    assert f.highlight(1299, 7) == .Active && f.highlight(1300, 2) == .Active
+}
+
+test "a concealed span is absent from Find and cannot silently travel with a copied selection" {
+    let t = vt.Terminal.new(3, 40)
+    t.feed_str("left \x1b[8mprivate雪\x1b[28m right")
+    let f = Find.open(t)
+    find_all(mut f, t, "private")
+    assert f.count() == 0
+    find_all(mut f, t, "right")
+    assert f.highlight(0, 15) == .Active
+    t.set_selection(vt.Selection {
+        anchor: vt.AbsPoint.new(0, 18), focus: vt.AbsPoint.new(0, 0), kind: .Char
+    })
+    assert (try copy_selection(t)).is_err()
+    t.set_selection(vt.Selection {
+        anchor: vt.AbsPoint.new(0, 16), focus: vt.AbsPoint.new(0, 16), kind: .Word
+    })
+    assert copy_selection(t)? == "right"
+}

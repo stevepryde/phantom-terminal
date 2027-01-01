@@ -1,0 +1,258 @@
+namespace phantom
+
+priv fn Commands.key(mut c: Commands, key: ui.KeyIn, mods: vt.KeyMods, mode: pty.LineMode, t: vt.Terminal) {
+    if mods.ctrl && key is .Char { ch } && (ch == 'u' || ch == 'c') {
+        c.line = ""
+        c.ignored = false
+        return
+    }
+    if mods.ctrl || mods.alt || mods.super_key || t.is_alt_screen() {
+        c.skip()
+        return
+    }
+    match key {
+        .Enter => c.submit(mode)
+        .Backspace => if !c.line.is_empty() {
+            c.line = c.line[0..std.text.prev_grapheme(c.line, c.line.len())].clone()
+        }
+        .Char { ch } => c.text(t, mode, std.text.from_scalar(ch))
+        .Space => c.text(t, mode, " ")
+        _ => c.skip()
+    }
+}
+
+priv fn Tab.key(mut t: Tab, key: ui.KeyIn, mods: ui.Mods, action: vt.KeyAction, mode: pty.LineMode, track: bool)
+    fails { Error } {
+    let data = encode_key(t.term, key, mods, action)
+    if data.is_empty() { return }
+    if action is .Release {
+        t.queue(move data)?
+    } else {
+        t.type_bytes(move data)?
+        if track { t.commands.key(key, terminal_mods(mods), mode, t.term) }
+    }
+}
+
+fn Tab.commit(mut t: Tab, text: str, composed: bool, action: vt.KeyAction, track: Option<pty.LineMode> = .None) fails { Error } {
+    if text.is_empty() { return }
+    if text.len() > INPUT_LIMIT || !(t.term.check_paste(text) is .Safe) {
+        fail Error { message: "Unsupported input from the text editor." }
+    }
+    // AppKit emits ordinary typing through insertText too. Interactive
+    // applications can request CSI-u for these keys. A composed string is
+    // text as a whole and must never be fragmented into key presses.
+    let scalar = std.text.scalar_at(text, 0)
+    if !composed && std.text.from_scalar(scalar).len() == text.len() {
+        let event = vt.KeyEvent {
+            key: .Char(scalar), text: text.clone(), action,
+            // AppKit's commit carries the character but omits Shift. Kitty
+            // report-all lowercases the key code and can omit the text.
+            mods: vt.KeyMods { shift: scalar >= 'A' && scalar <= 'Z' }
+        }
+        t.type_bytes(t.term.encode_key(event, .Both))?
+    } else {
+        let bytes = std.bytes.Bytes.with_capacity(text.len())
+        bytes.push_str(text)
+        t.type_bytes(move bytes)?
+    }
+    if track is .Some(mode) { t.commands.text(t.term, mode, text) }
+}
+
+priv fn Desk.key_action(mut d: Desk, key: ui.KeyIn, mods: ui.Mods, repeated: bool) -> bool {
+    let shortcut = d.bindings.lookup(key, mods)
+    if key is .Escape && (!(d.overlay is .None) || d.sidebar_focus || d.context.deploy_menu) {
+        if d.context.deploy_menu && d.overlay is .None { d.context.deploy_menu = false }
+        else if !repeated { d.pending.push(.Dismiss) }
+        d.changed = true
+        return true
+    }
+    if d.overlay is .Palette {
+        if key is .Up | .Down {
+            d.pending.push(.Navigate(if key is .Up { -1 } else { 1 }))
+            return true
+        }
+        if key is .Enter {
+            if !repeated { d.pending.push(.Accept) }
+            return true
+        }
+        if !(shortcut is .Some(.Configured(.TogglePalette))) { return false }
+    } else if d.overlay is .Settings {
+        if !(shortcut is .Some(.Configured(.ToggleSettings))) { return false }
+    } else if d.overlay is .Rename | .Paste {
+        if key is .Enter && d.overlay is .Rename {
+            if !repeated { d.pending.push(.Accept) }
+            return true
+        }
+        return false
+    } else if d.overlay is .Find {
+        if key is .Enter {
+            d.pending.push(.Search(if mods.shift { .Previous } else { .Next }))
+            return true
+        }
+        if shortcut is .Some(.Copy | .Paste | .PageUp | .PageDown) { return false }
+    }
+    if shortcut is .Some(s) {
+        if !repeated || s is .PageUp | .PageDown { d.pending.push(.Do(.Shortcut(s))) }
+        return true
+    }
+    false
+}
+
+// A repeat or key-up belongs to the recipient of the original press. The
+// native commit path carries a scalar, not a hardware key code. AppKit
+// reports the unshifted letter on release. Linux repeats only the last key
+// and does not always deliver releases, so never accumulate text there.
+priv fn Desk.key_continues(mut d: Desk, code: i32, repeated: bool, release: bool) -> bool {
+    let base = if code >= 65 && code <= 90 { code + 32 } else { code }
+    if release {
+        let .Some(i) = d.held_keys.find_index({ key => key == base }) else { return false }
+        let _ = d.held_keys.remove(i) ?? return false
+        return true
+    }
+    if repeated { return d.held_keys.contains(base) }
+    if std.os.target() is .Linux { d.held_keys.clear() }
+    if !d.held_keys.contains(base) {
+        if d.held_keys.len() >= 32 { let _ = d.held_keys.remove(0) ?? return false }
+        d.held_keys.push(base)
+    }
+    true
+}
+
+// Native fields own their shortcuts and IME composition. The terminal owns
+// Tab, control keys and text unless focus was explicitly moved to the sidebar.
+fn Runtime.keyboard(r: Runtime, mut d: Desk, sh: ui.Window, ev: ui.engine.HostEvent)
+    -> bool needs { ui.WindowHost, pty.PtySys } fails { Error } {
+    let kind = ev.kind
+    let release = kind == ui.engine.EV_KEY_UP
+    let repeated = (ev.mods & ui.engine.MOD_REPEAT) != 0
+    if kind != ui.engine.EV_KEY && kind != ui.engine.EV_TEXT && !release &&
+       kind != ui.engine.EV_PREEDIT && kind != ui.engine.EV_COMMIT { return false }
+    let terminal = d.overlay is .None && !d.sidebar_focus
+    let i = d.active
+    let tracking = d.plugin("frequent-commands")
+    if kind == ui.engine.EV_PREEDIT || kind == ui.engine.EV_COMMIT {
+        if kind == ui.engine.EV_PREEDIT && ev.mods > 0 { d.discard_commit = false }
+        let composing = (ev.mods & ui.engine.COMMIT_COMPOSED) != 0
+        if kind == ui.engine.EV_COMMIT && (if composing { d.discard_commit } else { !d.key_continues(ev.b, repeated, false) }) {
+            // Pop the paired payload even when its destination has gone.
+            let _ = sh.event_input(ev, 0.0, 0.0)
+            return true
+        }
+        if !terminal { return false }
+        let input = sh.event_input(ev, 0.0, 0.0)
+        let .Some(child) = r.children[i] else { return true }
+        match move input {
+            .Some(.Preedit { text, .. }) => d.preedit = move text
+            .Some(.Commit { text, composed }) => {
+                d.preedit = ""
+                let action: vt.KeyAction = if repeated { .Repeat } else { .Press }
+                let record: Option<pty.LineMode> = if tracking { .Some(child.line_mode()) } else { .None }
+                d.tabs[i].commit(text, composed, action, record)?
+            }
+            _ => {}
+        }
+        d.wake_cursor()
+        return true
+    }
+    let code = if kind == ui.engine.EV_TEXT { ev.b } else { ev.a }
+    if code <= 0 { return false }
+    let key = ui.engine.mac_key(code)
+    let mods = ui.engine.mac_mods(ev.mods)
+    if !release && d.key_action(key, mods, repeated) { return true }
+    if !d.key_continues(code, repeated, release) { return true }
+    if !terminal { return false }
+    if release && d.bindings.lookup(key, mods).is_some() { return true }
+    let .Some(child) = r.children[i] else {
+        if !release && !repeated && key is .Enter { d.pending.push(.Retry(d.tabs[i].id)) }
+        return true
+    }
+    let action: vt.KeyAction = if release { .Release } else if repeated { .Repeat } else { .Press }
+    let mode: pty.LineMode = if tracking && !release { child.line_mode() } else { .Unknown }
+    d.tabs[i].key(key, mods, action, mode, tracking)?
+    if !release {
+        d.preedit = ""
+        d.wake_cursor()
+        if key is .Enter { d.cwd_due = std.perf.now_ns() + 90_000_000 }
+    }
+    true
+}
+
+fn Runtime.apply_pending(mut r: Runtime, mut d: Desk, mut sh: ui.Window, mut w: ui.Scene<Msg>)
+    needs { std.sys.Process, std.os.Libc, DirectorySys, std.sys.Env, std.sys.Fs, std.sys.Clock, pty.PtySys, ui.WindowHost, StoreSys } {
+    while !d.pending.is_empty() && !d.exiting {
+        for msg in move std.mem.take(mut d.pending) {
+            if d.exiting { break }
+            r.handle(mut d, mut sh, move msg) catch { Error { message } => d.notify(message) }
+        }
+    }
+    if d.fullscreen {
+        d.fullscreen = false
+        ui.dispatch(mut w, mut d, .FullscreenNow)
+    }
+}
+
+priv fn Desk.resized(mut d: Desk, sh: ui.Window, width: f32, height: f32) needs { ui.WindowHost } {
+    if width <= 0.0 || height <= 0.0 { return }
+    d.width = width
+    d.height = height
+    d.insets(sh)
+    d.reveal_tab()
+    let now = std.perf.now_ns()
+    d.resize_due = now + 48_000_000
+    d.window_due = 0
+    if sh.window_display() is .Some(display) {
+        if width >= display.visible_rect().w - 2.0 && height >= display.visible_rect().h - 52.0 { return }
+    }
+    if width >= 560.0 && height >= 340.0 && width <= 16384.0 && height <= 16384.0 {
+        d.window_due = now + 300_000_000
+    }
+}
+
+fn Desk.remember_size(mut d: Desk) {
+    d.window_due = 0
+    let size = WindowSize { width: d.width.round().to_u64(), height: d.height.round().to_u64() }
+    if d.config.window_size != .Some(size) {
+        d.config.window_size = .Some(size)
+        d.mark_config()
+    }
+}
+
+fn Runtime.route(mut r: Runtime, mut d: Desk, mut sh: ui.Window, mut w: ui.Scene<Msg>, ev: ui.engine.HostEvent)
+    needs { std.sys.Process, std.os.Libc, DirectorySys, std.sys.Env, std.sys.Fs, std.sys.Clock, pty.PtySys, ui.WindowHost, StoreSys } {
+    if ev.kind == READABLE {
+        for t in mut d.tabs {
+            if t.fd == ev.a { t.readable = true }
+        }
+        return
+    }
+    if ev.kind == ui.engine.EV_QUIT {
+        d.exiting = true
+        return
+    }
+    // Native fields reconcile their provisional selection against the
+    // rendered model. Commit an edit before routing another text event
+    // from the same host batch, even if the set of controls is unchanged.
+    let editing = !(d.overlay is .None) && d.changed && ui.engine.ev_needs_routes(ev)
+    if !d.focus.is_none() || w.needs_routes_step() || editing {
+        present(mut d, mut sh, mut w)
+    }
+    if ev.kind == ui.engine.EV_BLUR || ev.kind == ui.engine.EV_FOCUS {
+        d.focused = ev.kind == ui.engine.EV_FOCUS
+        d.tabs[d.active].focus(d.focused)
+        d.reset_input()
+        d.drag = .None
+        d.wake_cursor()
+    }
+    if ev.kind == ui.engine.EV_RESIZE {
+        d.resized(sh, ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0)
+        if ev.a <= 0 || ev.b <= 0 { return }
+    }
+    let handled = r.keyboard(mut d, sh, ev) catch {
+        Error { message } => {
+            d.notify(message)
+            true
+        }
+    }
+    if !handled && !sh.route_event(ev, mut w, mut d) { d.exiting = true }
+    r.apply_pending(mut d, mut sh, mut w)
+}

@@ -1,0 +1,183 @@
+namespace phantom
+
+@derive(Copy)
+struct Thumb {
+    y: f32
+    h: f32
+    range: f32
+}
+
+fn scrollbar(t: vt.Terminal, height: f32) -> Option<Thumb> {
+    let lines = t.scrollback_len()
+    if lines == 0 || t.is_alt_screen() || height < 30.0 { return .None }
+    let track = height - 8.0
+    let h = std.num.max(22.0, track * t.rows().to_f32() / (lines + t.rows()).to_f32())
+    let range = track - h
+    let position = 1.0 - t.viewport_offset().to_f32() / lines.to_f32()
+    .Some(Thumb { y: 4.0 + range * position, h, range })
+}
+
+priv fn wheel_rows(mut t: Tab, dy: f32, precise: bool, line: f32) -> i64 {
+    if !precise {
+        t.wheel = 0.0
+        let rows = std.num.min(48, std.num.max(3, (dy.abs() / line).to_i64()))
+        return if dy > 0.0 { -rows } else { rows }
+    }
+    t.wheel -= dy / line
+    let rows = t.wheel.to_i64()
+    t.wheel -= rows.to_f32()
+    std.num.clamp(rows, -128, 128)
+}
+
+priv fn mouse_button(b: ui.Button) -> vt.MouseButton {
+    match b { .Left => .Left, .Right => .Right, .Middle => .Middle }
+}
+
+priv fn Tab.mouse(mut t: Tab, ev: ui.InputEvent, col: u64, row: u64,
+                  button: vt.MouseButton, action: vt.MouseAction) fails { Error } {
+    let bytes = t.term.encode_mouse(vt.MouseEvent {
+        button, action, mods: terminal_mods(ev.mods), col, row,
+        px_x: std.num.max(0.0, ev.x - INSET).to_u32(), px_y: std.num.max(0.0, ev.y - INSET).to_u32()
+    })
+    t.queue(move bytes)?
+}
+
+priv fn Tab.drag(mut t: Tab, e: ui.InputEvent, row: u64, col: u64) fails { Error } {
+    match t.gesture {
+        .Scrolling { offset } => {
+            let .Some(thumb) = scrollbar(t.term, e.rect.h) else { return }
+            if thumb.range <= 0.0 { return }
+            let ratio = std.num.clamp((e.y - offset - 4.0) / thumb.range, 0.0, 1.0)
+            let target = ((1.0 - ratio) * t.term.scrollback_len().to_f32()).round().to_i64()
+            t.scroll(.Delta(target - t.term.viewport_offset().to_i64()))
+        }
+        .Selecting { anchor, kind } => {
+            if e.y < 0.0 { t.scroll(.Delta(1)) }
+            if e.y > e.rect.h { t.scroll(.Delta(-1)) }
+            let abs_row = t.term.scrollback_len() - t.term.viewport_offset() + row
+            let focus = vt.AbsPoint.new(abs_row, col)
+            if kind is .Char && abs_row == anchor.abs_row && col == anchor.col {
+                t.term.clear_selection()
+            } else {
+                t.term.set_selection(vt.Selection { anchor, focus, kind })
+            }
+        }
+        .Reporting(button) => t.mouse(e, col, row, button, .Move)?
+        .None => {
+            if t.term.modes.mouse_tracking is .Any && !e.mods.shift {
+                t.mouse(e, col, row, .None, .Move)?
+            }
+        }
+    }
+}
+
+// Blood 0.0.29 exposes one system clipboard. Keep the Linux middle-click
+// selection private to this window so selecting output never replaces it.
+fn Desk.pointer(mut d: Desk, e: ui.InputEvent) fails { Error } {
+    let i = d.active
+    let finding = d.overlay is .Find
+    let local = std.os.target() is .Linux && !finding
+    if local && e.kind is .Down { button: .Middle, .. } &&
+       (d.tabs[i].term.modes.mouse_tracking is .None || e.mods.shift) {
+        if !d.primary.is_empty() { d.paste(d.primary.clone())? }
+        return
+    }
+    let completed = local && e.kind is .Up { button: .Left } && d.tabs[i].gesture is .Selecting
+    d.tabs[i].pointer(e, d.metrics, finding)?
+    if completed && d.tabs[i].term.selection().is_some() {
+        let text = copy_selection(d.tabs[i].term) ?? ""
+        d.primary = if text.len() <= INPUT_LIMIT { move text } else { "" }
+    }
+}
+
+fn Tab.pointer(mut t: Tab, e: ui.InputEvent, m: Metrics, finding: bool) fails { Error } {
+    let col = std.num.min(t.term.cols() - 1, (std.num.max(0.0, e.x - INSET) / m.cell).to_u64())
+    let row = std.num.min(t.term.rows() - 1,
+        first_visible_row(t.term, t.frame) + (std.num.max(0.0, e.y - INSET) / m.line).to_u64())
+    let reporting = !(t.term.modes.mouse_tracking is .None) && !e.mods.shift && !finding
+    match e.kind {
+        .Wheel { dy, precise, .. } => {
+            if dy == 0.0 { return }
+            let rows = wheel_rows(mut t, dy, precise, m.line)
+            let count = if rows < 0 { -rows } else { rows }
+            if reporting {
+                let button: vt.MouseButton = if rows > 0 { .WheelUp } else { .WheelDown }
+                for _ in 0..count.to_u64() { t.mouse(e, col, row, button, .Press)? }
+            } else if t.term.is_alt_screen() && t.term.modes.alt_scroll && !finding && !e.mods.shift {
+                let key: ui.KeyIn = if rows > 0 { .Up } else { .Down }
+                for _ in 0..count.to_u64() { t.queue(encode_key(t.term, key, ui.Mods {}, .Press))? }
+            } else if rows != 0 {
+                t.scroll(.Delta(rows))
+            }
+        }
+        .Down { button, clicks } => {
+            if button is .Left && e.x >= e.rect.w - 11.0 && scrollbar(t.term, e.rect.h) is .Some(thumb) {
+                if e.y < thumb.y { t.scroll(.PageUp) }
+                else if e.y > thumb.y + thumb.h { t.scroll(.PageDown) }
+                else { t.gesture = .Scrolling { offset: e.y - thumb.y } }
+                return
+            }
+            if finding { return }
+            if reporting {
+                let b = mouse_button(button)
+                t.gesture = .Reporting(b)
+                t.mouse(e, col, row, b, .Press)?
+            } else if button is .Left {
+                let kind: vt.SelectionKind = if clicks >= 3 { .Line } else if clicks == 2 { .Word }
+                    else if e.mods.opt { .Block } else { .Char }
+                let point = vt.AbsPoint.new(t.term.scrollback_len() - t.term.viewport_offset() + row, col)
+                let anchor = if e.mods.shift && t.term.selection() is .Some(sel) { sel.anchor } else { point }
+                t.gesture = .Selecting { anchor, kind }
+                if kind is .Char && !e.mods.shift { t.term.clear_selection() }
+                else { t.term.set_selection(vt.Selection { anchor, focus: point, kind }) }
+            }
+        }
+        .Move => if !finding || t.gesture is .Scrolling { t.drag(e, row, col)? }
+        .Up { .. } => {
+            let gesture = t.gesture
+            // A short drag can end before the next frame arms Move events.
+            // The captured release carries the final position in either case.
+            if gesture is .Selecting | .Scrolling { t.drag(e, row, col)? }
+            t.gesture = .None
+            if gesture is .Reporting(b) { t.mouse(e, col, row, b, .Release)? }
+        }
+        .Cancel => t.gesture = .None
+        _ => {}
+    }
+}
+
+fn Tab.search(mut t: Tab, action: SearchAction) {
+    match action {
+        .Case => t.find.case_sensitive = !t.find.case_sensitive
+        .Word => t.find.whole_word = !t.find.whole_word
+        .Pattern => t.find.regex = !t.find.regex
+        .Selection => t.find.selection_only = !t.find.selection_only
+        .Previous => t.find.previous()
+        .Next => t.find.next()
+    }
+    if !(action is .Previous | .Next) { t.find.search(t.term) }
+    t.find.reveal(mut t.term)
+    t.dirty = true
+}
+
+fn Tab.paste(mut t: Tab, text: str) fails { Error } {
+    t.commands.skip()
+    t.type_bytes(t.term.encode_paste(text))?
+}
+
+fn Desk.paste(mut d: Desk, move text: str) fails { Error } {
+    if text.len() > INPUT_LIMIT {
+        fail Error { message: "Paste up to 1 MiB at a time." }
+    }
+    if d.tabs[d.active].term.check_paste(text) is .Unsafe { has_control, has_bracket_end, .. } {
+        if has_control || has_bracket_end {
+            fail Error { message: "Paste blocked because the clipboard contains control characters." }
+        }
+        d.reset_input()
+        d.overlay = .Paste { id: d.tabs[d.active].id, text: move text }
+        d.focus = ui.key("root").child("modal").child("center").child("dialog").child("actions").child("Cancel")
+    } else {
+        d.tabs[d.active].paste(text)?
+    }
+    d.wake_cursor()
+}

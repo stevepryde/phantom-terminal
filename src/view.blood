@@ -1,0 +1,102 @@
+namespace phantom
+
+priv fn terminal_bar(t: Tab, width: f32, height: f32, mut v: ui.View<Msg>) {
+    let .Some(thumb) = scrollbar(t.term, height) else { return }
+    let id = t.id
+    let drag = t.gesture is .Scrolling
+    v.row("track", ui.Box { h: .Fill, justify: .End }) { mut v =>
+        let hot = v.is_hovered(v.scope_id().child("corridor"))
+        let stile = v.style(ui.Style { bg: .Some(color(0xe4e4fa, if hot || drag { 0.61 } else { 0.26 })), radius: 3.0 })
+        let pad = ui.Insets { top: thumb.y, right: 2.0 }
+        v.col("corridor", ui.Box { w: fixed(11.0), h: .Fill, align: .End, pad }) { mut v =>
+            v.rect("thumb", ui.Box { w: fixed(if hot || drag { 6.0 } else { 3.0 }), h: fixed(thumb.h), style: stile })
+        }
+        v.on_input_masked(ui.InputMask.pointer().with(.Wheel)) { move event =>
+            if event.kind is .Leave || event.kind is .Move && !drag { return .Pass }
+            event.x += width - event.rect.w
+            event.rect.w = width
+            .Send(.Pointer { id, event: move event })
+        }
+        v.cursor(.Default)
+    }
+}
+
+priv fn terminal_view(d: Desk, height: f32, mut v: ui.View<Msg>) {
+    let t = d.tabs[d.active]
+    let id = t.id
+    if !t.problem.is_empty() {
+        v.col("unavailable", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 14.0, pad: ui.Insets.all(16.0) }) { mut v =>
+            let style = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), color: .Some(color(INK)) })
+            v.text_box("message", t.problem, .Fill, .Hug, style)
+            v.row("actions", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                action_button(mut v, "Profiles", .Profiles)
+                action_button(mut v, "Try again", .Retry(id), true)
+            }
+        }
+        return
+    }
+    let ring = d.ring_until != 0
+    let clip = v.style(ui.Style {
+        clip_children: true, border_w: if ring { 1.0 } else { 0.0 }, border: .Some(ui_theme_accent(d.config.ui_theme))
+    })
+    let cursor = d.focused && d.overlay is .None && !d.sidebar_focus && (d.cursor_on || !d.config.cursor_blink)
+    v.stack("terminal", ui.Box { h: .Fill, style: clip }) { mut v =>
+        draw_grid(mut v, t.term, t.frame, t.find, d.config, d.metrics, cursor, d.preedit)
+        terminal_bar(t, d.width - d.left() - d.right(), height, mut v)
+    }
+    let mask = ui.InputMask.pointer().with(.Wheel).without(.Leave)
+    if t.gesture is .None && !(t.term.modes.mouse_tracking is .Any) { mask = mask.without(.Move) }
+    v.on_input_masked(mask) { move event => .Send(.Pointer { id, event: move event }) }
+    v.cursor(.Text)
+    v.describe_label("Terminal")
+}
+
+priv fn open_sidebar(mut v: ui.View<Msg>) {
+    v.col("show", ui.Box { h: .Fill, align: .End, pad: ui.Insets.all(8.0) }) { mut v =>
+        let bg = v.style(ui.Style { bg: .Some(color(0x16161c, 0.78)), radius: 4.0 })
+        v.row("button", ui.Box { style: bg, w: .Hug }) { mut v =>
+            icon(mut v, "open", "sidebar.right", "Show context sidebar", .Do(.Sidebar), 30.0, 13.0)
+        }
+    }
+}
+
+impl ui.App<Msg> for Desk {
+    fn draw(d: Self, mut v: ui.View<Msg>) {
+        if d.tabs.is_empty() { return }
+        let width = v.width() - d.left()
+        let height = std.num.max(0.0, v.height() - d.top())
+        let base = v.style(ui.Style { bg: .Some(color(0x101014)), clip_children: true })
+        v.stack("root", ui.Box { h: .Fill, style: base }) { mut v =>
+            v.col("shell", ui.Box.fill()) { mut v =>
+                draw_tabs(d, mut v)
+                v.row("body", ui.Box.fill()) { mut v =>
+                    if d.vertical() { tab_rail(d, mut v) }
+                    v.stack("workspace", ui.Box.fill()) { mut v =>
+                        d.art.draw(d.config, width, height, mut v)
+                        v.row("surface", ui.Box.fill()) { mut v =>
+                            terminal_view(d, height, mut v)
+                            if d.right() > 0.0 { sidebar(d, mut v) }
+                        }
+                        if d.config.context_actions.enabled && d.right() == 0.0 { open_sidebar(mut v) }
+                    }
+                }
+            }
+            match d.overlay {
+                .None => {}
+                .Find => find_overlay(d, mut v)
+                .Settings(s) => {
+                    v.scope("preferences", { move msg => Msg.Edit(move msg) }) { mut child =>
+                        draw_settings(s, d.config, mut child)
+                    }
+                }
+                _ => modal(d, mut v)
+            }
+            if !d.notice.is_empty() { toast(d, mut v) }
+        }
+    }
+
+    fn on(mut d: Self, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        if msg is .FullscreenNow { cmds.fullscreen() }
+        else { d.pending.push(msg.clone()) }
+    }
+}

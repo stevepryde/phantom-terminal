@@ -1,0 +1,320 @@
+namespace phantom
+
+@derive(Copy, Eq)
+pub enum SettingsPage {
+    Appearance
+    Profiles
+    Terminal
+    Session
+    Context
+    Colours
+    Keybindings
+}
+
+@derive(Copy, Eq)
+pub enum SettingResult {
+    Dismiss
+    Changed
+    Unchanged
+}
+
+@derive(Copy, Eq)
+pub enum SettingConfirmation {
+    None
+    Discard
+    DeleteProfile
+    RemoveBinding(u64)
+    ResetBindings
+}
+
+pub enum ProfileEdit {
+    Name(str)
+    Program(str)
+    Directory(str)
+    AddArg
+    Arg { index: u64, value: str }
+    RemoveArg(u64)
+}
+
+@derive(Copy, Eq)
+pub enum SettingMenu { None, Themes, Fonts, Actions, Colour(u64) }
+
+pub enum SettingMsg {
+    Close
+    Page(SettingsPage)
+    Rail(f32)
+    Confirm(SettingConfirmation)
+    Discard
+    Menu(SettingMenu)
+    Font(str)
+    FontSize(u64)
+    LineHeight(f64)
+    Cursor(str)
+    Blink
+    Theme(str)
+    Background(str)
+    BackgroundOpacity(u64)
+    PanelOpacity(u64)
+    Tabs(str)
+    Chrome(str)
+    Scrollback(str)
+    Restore
+    Context
+    Plugin(str)
+    Colour { index: u64, hex: str }
+    EditProfile(u64)
+    AddProfile
+    DefaultProfile(u64)
+    DeleteProfile
+    Profile(ProfileEdit)
+    AddBinding(str)
+    Shortcut { index: u64, keys: str }
+    RemoveBinding(u64)
+    ResetBindings
+}
+
+pub struct Settings {
+    priv page: SettingsPage = .Appearance
+    priv rail: f32 = 182.0
+    priv profile: Option<u64> = .None
+    priv confirm: SettingConfirmation = .None
+    priv menu: SettingMenu = .None
+    priv scrollback: str
+    // A partial edit lives here only until the whole draft validates.
+    priv pending: Option<AppConfig> = .None
+    priv problem: str = ""
+}
+
+pub fn Settings.open(c: AppConfig) -> Settings {
+    Settings { scrollback: "${c.scrollback_lines}" }
+}
+
+fn Settings.profiles(c: AppConfig) -> Settings {
+    let s = Settings.open(c)
+    s.page = .Profiles
+    s
+}
+
+priv fn next_shell_id(c: AppConfig) -> str {
+    let n = c.shell_profiles.len() + 1
+    loop {
+        let id = "profile-$n"
+        if !c.shell_profiles.any({ p => p.id == id }) { return id }
+        n += 1
+    }
+}
+
+priv fn next_binding_id(c: AppConfig) -> str {
+    let n = c.keybindings.len() + 1
+    loop {
+        let id = "shortcut-$n"
+        if !c.keybindings.any({ b => b.id == id }) { return id }
+        n += 1
+    }
+}
+
+priv fn Settings.validate(s: Settings, saved: Vec<Keybinding>, mut d: AppConfig) fails { Error } {
+    d.scrollback_lines = std.num.parse_u64(s.scrollback) ?? fail Error {
+        message: "Enter a whole number of scrollback lines"
+    }
+    validate_config(d)?
+    for b in d.keybindings {
+        let .Some(combo) = parse_combo(b.keys) else {
+            fail Error { message: "${action_label(b.action)} needs a valid shortcut" }
+        }
+        // Legacy conflicts should not block unrelated settings. The dispatcher
+        // reserves built-ins before trying configured shortcuts.
+        if saved.contains(b) { continue }
+        if host_shortcut(combo) || Shortcuts.new([]).lookup(combo.key, combo.mods).is_some() {
+            fail Error { message: "This shortcut is reserved by the app" }
+        }
+        for other in d.keybindings {
+            if other.id != b.id && parse_combo(other.keys) == .Some(combo) {
+                fail Error { message: "${action_label(other.action)} already uses this shortcut" }
+            }
+        }
+    }
+}
+
+pub fn Settings.edit(mut s: Settings, mut c: AppConfig, move msg: SettingMsg) -> SettingResult {
+    match msg {
+        .Close => {
+            if s.menu != .None {
+                s.menu = .None
+            } else if s.confirm != .None && s.confirm != .Discard {
+                s.confirm = .None
+            } else if s.pending.is_some() {
+                s.confirm = .Discard
+            } else {
+                return .Dismiss
+            }
+            return .Unchanged
+        }
+        .Discard => {
+            if s.confirm == .Discard { return .Dismiss }
+            return .Unchanged
+        }
+        .Confirm(choice) => {
+            s.confirm = choice
+            return .Unchanged
+        }
+        .Page(page) => {
+            s.page = page
+            s.profile = .None
+            s.menu = .None
+            s.confirm = .None
+            return .Unchanged
+        }
+        .Rail(width) => {
+            s.rail = std.num.clamp<f32>(width, 160.0, 400.0)
+            return .Unchanged
+        }
+        .EditProfile(i) => {
+            s.profile = .Some(i)
+            s.confirm = .None
+            return .Unchanged
+        }
+        .Menu(menu) => {
+            s.menu = if s.menu == menu { .None } else { menu }
+            return .Unchanged
+        }
+        _ => {}
+    }
+
+    let d = match move std.mem.replace(mut s.pending, .None) {
+        .None => c.clone()
+        .Some(draft) => {
+            // Runtime-owned data can change while a text field is incomplete.
+            draft.window_size = c.window_size
+            draft.trusted_projects = c.trusted_projects.clone()
+            let ctx = c.context_actions.clone()
+            ctx.enabled = draft.context_actions.enabled
+            for plugin in mut ctx.plugins {
+                if plugin_index(draft.context_actions, plugin.id) is .Some(i) {
+                    plugin.enabled = draft.context_actions.plugins[i].enabled
+                }
+            }
+            draft.context_actions = move ctx
+            draft
+        }
+    }
+    s.apply(mut d, move msg)
+    s.validate(c.keybindings, mut d) catch {
+        Error { message } => {
+            s.problem = message
+            s.pending = .Some(move d)
+            return .Unchanged
+        }
+    }
+    s.problem = ""
+    if c == d { return .Unchanged }
+    c = move d
+    .Changed
+}
+
+priv fn Settings.apply(mut s: Settings, mut d: AppConfig, move msg: SettingMsg) {
+    let confirmed = s.confirm
+    s.confirm = .None
+    if !(msg is .Colour { index, .. } && s.menu == .Colour(index)) { s.menu = .None }
+    match move msg {
+        .Font(name) => d.font_family = name
+        .FontSize(size) => d.font_size = size
+        .LineHeight(height) => d.line_height = height
+        .Cursor(shape) => d.cursor_style = shape
+        .Blink => d.cursor_blink = !d.cursor_blink
+        .Theme(name) => d.ui_theme = name
+        .Background(name) => d.terminal_background = name
+        .BackgroundOpacity(value) => d.terminal_background_opacity = value
+        .PanelOpacity(value) => d.panel_opacity = value
+        .Tabs(layout) => d.tab_layout = layout
+        .Chrome(chrome) => d.window_chrome = chrome
+        .Scrollback(value) => s.scrollback = value
+        .Restore => d.restore_on_launch = !d.restore_on_launch
+        .Context => d.context_actions.enabled = !d.context_actions.enabled
+        .Plugin(id) => {
+            if d.context_actions.enabled && plugin_index(d.context_actions, id) is .Some(i) {
+                d.context_actions.plugins[i].enabled = !d.context_actions.plugins[i].enabled
+            }
+        }
+        .Colour { index, hex } => set_colour(mut d.theme, index, move hex)
+        .AddProfile => {
+            if d.shell_profiles.len() >= 64 { return }
+            let id = next_shell_id(d)
+            s.profile = .Some(d.shell_profiles.len())
+            d.shell_profiles.push(ShellProfile { id, name: "New Profile" })
+        }
+        .DefaultProfile(i) => {
+            if i < d.shell_profiles.len() { d.default_shell_profile_id = d.shell_profiles[i].id.clone() }
+        }
+        .DeleteProfile => {
+            let .Some(i) = s.profile else { return }
+            if confirmed != .DeleteProfile || d.shell_profiles.len() <= 1 { return }
+            let p = d.shell_profiles.remove(i) ?? return
+            if d.default_shell_profile_id == p.id { d.default_shell_profile_id = d.shell_profiles[0].id.clone() }
+            s.profile = .None
+        }
+        .AddBinding(action) => {
+            if d.keybindings.len() >= 128 { return }
+            let id = next_binding_id(d)
+            d.keybindings.push(Keybinding { id, action, keys: "" })
+        }
+        .Shortcut { index, keys } => {
+            if index < d.keybindings.len() { d.keybindings[index].keys = keys }
+        }
+        .RemoveBinding(i) => {
+            if confirmed == .RemoveBinding(i) { let _ = d.keybindings.remove(i) ?? return }
+        }
+        .ResetBindings => {
+            if confirmed == .ResetBindings { d.keybindings = default_keybindings() }
+        }
+        .Profile(change) => {
+            let .Some(i) = s.profile else { return }
+            if i < d.shell_profiles.len() { edit_shell(mut d.shell_profiles[i], move change) }
+        }
+        _ => {}
+    }
+}
+
+priv fn edit_shell(mut p: ShellProfile, move msg: ProfileEdit) {
+    match move msg {
+        .Name(name) => p.name = name
+        .Program(program) => p.command = program
+        .Directory(path) => p.cwd = if path.is_empty() { .None } else { .Some(path) }
+        .AddArg => if p.args.len() < 128 { p.args.push("") }
+        .Arg { index, value } => if index < p.args.len() { p.args[index] = value }
+        .RemoveArg(index) => { let _ = p.args.remove(index) ?? return }
+    }
+}
+
+priv const COLOUR_NAMES: [str; 20] = [
+    "Background", "Foreground", "Cursor", "Selection",
+    "Black", "Red", "Green", "Yellow", "Blue", "Magenta", "Cyan", "White",
+    "Bright black", "Bright red", "Bright green", "Bright yellow", "Bright blue",
+    "Bright magenta", "Bright cyan", "Bright white",
+]
+
+priv fn set_colour(mut t: Theme, index: u64, move hex: str) {
+    match index {
+        0 => t.background = hex
+        1 => t.foreground = hex
+        2 => t.cursor = hex
+        3 => t.selection = hex
+        4 => t.black = hex
+        5 => t.red = hex
+        6 => t.green = hex
+        7 => t.yellow = hex
+        8 => t.blue = hex
+        9 => t.magenta = hex
+        10 => t.cyan = hex
+        11 => t.white = hex
+        12 => t.bright_black = hex
+        13 => t.bright_red = hex
+        14 => t.bright_green = hex
+        15 => t.bright_yellow = hex
+        16 => t.bright_blue = hex
+        17 => t.bright_magenta = hex
+        18 => t.bright_cyan = hex
+        19 => t.bright_white = hex
+        _ => {}
+    }
+}

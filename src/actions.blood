@@ -1,0 +1,270 @@
+namespace phantom
+
+fn Desk.insets(mut d: Desk, sh: ui.Window) needs { ui.WindowHost } {
+    let inset = sh.titlebar_insets()
+    d.left_inset = inset.left
+    d.right_inset = inset.right
+    d.top_inset = inset.top
+}
+
+fn Desk.appearance(mut d: Desk, mut sh: ui.Window) needs { ui.WindowHost } fails { Error } {
+    d.metrics = Metrics.measure(mut sh, d.config)
+    let custom = d.custom_chrome()
+    let pos: Option<ui.TrafficLightInset> = if custom { .Some(ui.TrafficLightInset { start: 14.0, top: 13.0 }) } else { .None }
+    let _ = sh.set_traffic_light_inset(pos)
+    d.insets(sh)
+    d.reveal_tab()
+    d.art.update(mut sh, d.config.terminal_background)?
+    for tab in mut d.tabs {
+        apply_palette(mut tab.term, d.config.theme)
+        tab.dirty = true
+    }
+    d.wake_cursor()
+}
+
+priv fn Runtime.edit(mut r: Runtime, mut d: Desk, mut sh: ui.Window, move msg: SettingMsg)
+    needs { StoreSys, ui.WindowHost, pty.PtySys } fails { Error } {
+    let .Settings(s) = move std.mem.replace(mut d.overlay, .None) else { return }
+    let next = d.config.clone()
+    let result = s.edit(mut next, move msg)
+    if result is .Dismiss {
+        d.dismiss()
+        return
+    }
+    d.overlay = .Settings(move s)
+    if result != .Changed { return }
+    d.stored = .Some(save_preferences(mut r.store, d.stored, mut next)?)
+    d.config_due = 0
+    let paint = d.config.font_size != next.font_size || d.config.font_family != next.font_family ||
+        d.config.line_height != next.line_height || d.config.terminal_background != next.terminal_background ||
+        d.config.theme != next.theme || d.config.window_chrome != next.window_chrome ||
+        d.config.tab_layout != next.tab_layout
+    let reset_context = d.config.context_actions != next.context_actions
+    if d.config.keybindings != next.keybindings { d.bindings = Shortcuts.new(next.keybindings) }
+    if next.scrollback_lines != d.config.scrollback_lines { d.notify("New tabs will use this scrollback target.") }
+    d.config = move next
+    if reset_context {
+        d.directories = selected_directories(d.config.context_actions)
+        d.invalidate_context()
+        if !d.plugin("frequent-commands") {
+            for t in mut d.tabs { t.commands = Commands {} }
+        }
+    }
+    if paint { d.appearance(mut sh)? }
+    if paint || reset_context { r.resize(mut d)? }
+    d.wake_cursor()
+}
+
+priv fn Desk.change_sidebar(mut d: Desk, focus: bool) {
+    if !d.config.context_actions.enabled { return }
+    d.dismiss()
+    if !focus && d.right() > 0.0 {
+        d.config.context_actions.panel_collapsed = true
+    } else {
+        d.config.context_actions.panel_collapsed = false
+        d.context.due = 0
+        if focus {
+            d.sidebar_focus = true
+            d.focus = ui.key("root").child("shell").child("body").child("workspace").child("surface").child("context").child("divider")
+        }
+    }
+    d.mark_config()
+}
+
+priv fn Runtime.split(r: Runtime, mut d: Desk, right: bool, width: f32) needs { pty.PtySys } fails { Error } {
+    if right {
+        d.config.context_actions.sidebar_width = std.num.clamp(width, 100.0, std.num.min(8192.0, d.width * 0.5)).round().to_u64()
+        d.mark_config()
+    } else {
+        d.rail = std.num.clamp(width, 144.0, 360.0)
+    }
+    r.resize(mut d)?
+}
+
+priv fn Runtime.drag_tab(mut r: Runtime, mut d: Desk, id: u64, e: ui.DragEvent) {
+    let .Some(i) = d.index(id) else { return }
+    if e.kind is .Cancel | .Start {
+        d.drag = .None
+        return
+    }
+    // Blood captures the pointer for on_drag even on a stationary press.
+    // on_click still handles keyboard activation of this tab.
+    if e.kind is .End && d.drag.is_none() && e.dx.abs() < 8.0 && e.dy.abs() < 8.0 {
+        d.pending.push(.Do(.Select(id)))
+        return
+    }
+    let distance = if d.vertical() { e.dy } else { e.dx }
+    if distance.abs() >= 8.0 || d.drag.is_some() {
+        let step = if d.vertical() { e.rect.h } else { e.rect.w + 24.0 }
+        let j = i.to_i64() + (distance / std.num.max(1.0, step)).round().to_i64()
+        let target = std.num.clamp(j, 0, d.tabs.len().to_i64() - 1).to_u64()
+        if e.kind is .End {
+            d.drag = .None
+            r.reorder(mut d, i, target)
+        } else {
+            d.drag = .Some(Reorder { id, target })
+        }
+    }
+}
+
+priv fn Desk.open_find(mut d: Desk) {
+    if !(d.overlay is .Find) {
+        d.dismiss()
+        d.tabs[d.active].find = Find.open(d.tabs[d.active].term)
+        d.overlay = .Find
+    }
+    d.focus = ui.key("root").child("find-host").child("find").child("query")
+    d.select_all = true
+}
+
+priv fn Desk.rename(mut d: Desk) {
+    d.dismiss()
+    let tab = d.tabs[d.active]
+    d.overlay = .Rename { id: tab.id, value: tab.name() }
+    d.focus = ui.key("root").child("modal").child("center").child("dialog").child("name")
+    d.select_all = true
+}
+
+priv fn Desk.open_palette(mut d: Desk) {
+    let was_open = d.overlay is .Palette
+    d.dismiss()
+    if !was_open {
+        d.overlay = .Palette(d.choices(""))
+        d.reveal_row = true
+        d.focus = ui.key("root").child("modal").child("center").child("dialog").child("query")
+    }
+}
+
+priv fn Runtime.shortcut(mut r: Runtime, mut d: Desk, mut sh: ui.Window, key: Shortcut)
+    needs { std.os.Libc, DirectorySys, std.sys.Env, std.sys.Fs, std.sys.Clock, pty.PtySys, ui.WindowHost, StoreSys }
+    fails { Error } {
+    match key {
+        .Configured(.NewTab) => {
+            r.cwd(mut d, d.active)
+            let cwd = canonical_dir(d.tabs[d.active].record.cwd) ?? ""
+            r.open_tab(mut d, sh, .Shell { cwd })?
+        }
+        .Configured(.CloseTab) => r.close_tab(mut d, d.active)
+        .Configured(.RenameTab) => d.rename()
+        .Configured(.ToggleSettings) => {
+            if d.overlay is .Settings {
+                r.edit(mut d, mut sh, .Close)?
+            } else {
+                d.dismiss()
+                d.overlay = .Settings(Settings.open(d.config))
+            }
+        }
+        .Configured(.TogglePalette) => d.open_palette()
+        .Switch(index) => {
+            if index < d.tabs.len() {
+                d.dismiss()
+                d.activate(index)
+            }
+        }
+        .Find => d.open_find()
+        .Fullscreen => d.fullscreen = true
+        .Copy => {
+            let value = copy_selection(d.tabs[d.active].term)?
+            if !value.is_empty() && !sh.clipboard_write(value) {
+                fail Error { message: "Could not copy the selection." }
+            }
+        }
+        .Paste => if d.tabs[d.active].problem.is_empty() && sh.clipboard_read() is .Some(text) { d.paste(move text)? }
+        .PageUp => d.tabs[d.active].scroll(.PageUp)
+        .PageDown => d.tabs[d.active].scroll(.PageDown)
+    }
+}
+
+fn Runtime.handle(mut r: Runtime, mut d: Desk, mut sh: ui.Window, move msg: Msg)
+    needs { std.sys.Process, std.os.Libc, DirectorySys, std.sys.Env, std.sys.Fs, std.sys.Clock, pty.PtySys, ui.WindowHost, StoreSys }
+    fails { Error } {
+    d.changed = true
+    match move msg {
+        .Do(.Shortcut(action)) => r.shortcut(mut d, mut sh, action)?
+        .Do(.Select(id)) => if d.index(id) is .Some(i) {
+            d.dismiss()
+            d.activate(i)
+        }
+        .Do(.Profile(id)) => r.open_tab(mut d, sh, .Shell { profile_id: move id })?
+        .Do(.Preset(theme)) => {
+            let next = d.config.clone()
+            next.ui_theme = move theme
+            d.stored = .Some(save_preferences(mut r.store, d.stored, mut next)?)
+            d.config = move next
+            d.directories = selected_directories(d.config.context_actions)
+            d.config_due = 0
+        }
+        .Do(.Sidebar) => {
+            d.change_sidebar(false)
+            r.resize(mut d)?
+        }
+        .Do(.FocusSidebar) => {
+            d.change_sidebar(true)
+            r.resize(mut d)?
+        }
+        .Close(id) => if d.index(id) is .Some(i) { r.close_tab(mut d, i) }
+        .Profiles => {
+            d.dismiss()
+            d.overlay = .Settings(Settings.profiles(d.config))
+        }
+        .Retry(id) => if d.tabs[d.active].id == id && !d.tabs[d.active].problem.is_empty() {
+            r.resume_shell(mut d, sh, d.active) catch {
+                Error { message } => d.tabs[d.active].problem = move message
+            }
+        }
+        .DragTab { id, event } => r.drag_tab(mut d, id, event)
+        .PageTabs(delta) => d.first = std.num.clamp(d.first.to_i64() + delta, 0, d.tabs.len().to_i64() - 1).to_u64()
+        .Resize { right, event } => {
+            if event.kind is .Move | .End {
+                let x = event.rect.x + event.dx
+                r.split(mut d, right, if right { d.width - x } else { x + SPLIT })?
+            }
+        }
+        .Nudge { right, delta } => {
+            let width = if right { d.right() - delta.to_f32() } else { d.left() + delta.to_f32() }
+            r.split(mut d, right, width)?
+        }
+        .Edit(m) => if d.overlay is .Settings { r.edit(mut d, mut sh, move m)? }
+        .Pointer { id, event } => {
+            if d.tabs[d.active].id != id || !(d.overlay is .None | .Find) { return }
+            if event.kind is .Down && d.sidebar_focus {
+                d.sidebar_focus = false
+                d.reset_input()
+            }
+            d.pointer(event)?
+        }
+        .Text(text) => d.update_text(move text)
+        .Choose(index) => if d.overlay is .Palette { d.accept(.Some(index))? }
+        .Accept => d.accept(.None)?
+        .Navigate(delta) => if d.overlay is .Palette { d.navigate(delta) }
+        .Search(action) => if d.overlay is .Find {
+            d.tabs[d.active].search(action)
+            d.focus = ui.key("root").child("find-host").child("find").child("query")
+        }
+        .Dismiss => {
+            if d.overlay is .Settings { r.edit(mut d, mut sh, .Close)? }
+            else { d.dismiss() }
+        }
+        .Section(id) => if plugin_index(d.config.context_actions, id) is .Some(index) {
+            let closed = d.config.context_actions.plugins[index].section_collapsed
+            d.config.context_actions.plugins[index].section_collapsed = !closed
+            d.mark_config()
+        }
+        .Directory(cwd) => {
+            if !d.plugin("recent-directories") || !d.directories.any({ entry => entry.path == cwd }) ||
+               canonical_dir(cwd)? != cwd {
+                fail Error { message: "This directory has moved. Open it from a shell to update its location." }
+            }
+            r.open_tab(mut d, sh, .Shell { cwd: move cwd })?
+        }
+        .Project { generation, action } => {
+            r.project(mut d, sh, generation, move action) catch {
+                Error { message } => {
+                    d.context.due = 0
+                    fail Error { message }
+                }
+            }
+        }
+        .FullscreenNow => {}
+    }
+}

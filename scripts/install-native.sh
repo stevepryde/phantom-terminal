@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build the native Phantom Terminal app (crates/phantom-app) and install it
-# locally. No Bun, no Node, no network - just cargo and the OS tools.
+# Build Phantom Terminal with the pinned Blood toolchain and install it
+# locally. Run blood pkg fetch once to populate the dependency cache.
 #
 # It installs WHAT IS CHECKED OUT and never touches git: update with your normal
 # workflow (`git pull`, switch branches) first, then run this. Phantom ships no
@@ -9,11 +9,7 @@
 # macOS:
 #   - Assembles a "Phantom Terminal.app" bundle around the `phantom` binary,
 #     using the app icon at assets/icons/icon.icns.
-#   - Ad-hoc signs it (codesign -s -). That is all a personal, locally-built app
-#     needs to run - no Apple Developer ID and no notarization required. Those
-#     only matter for distributing to *other* machines, where Gatekeeper checks
-#     a Developer ID signature + notarization ticket. For your own machine an
-#     ad-hoc signature plus stripping the quarantine flag is enough.
+#   - Ad-hoc signs it (codesign -s -) for local use.
 #   - Installs to /Applications/Phantom Terminal.app (override with INSTALL_DIR).
 #   - Links the bundled CLI to ~/.local/bin/phantom (override with
 #     CLI_INSTALL_DIR) when that path is free or already Phantom-owned.
@@ -56,41 +52,28 @@ done
 PRODUCT_NAME="Phantom Terminal"
 BIN_NAME="phantom"
 IDENTIFIER="com.phantom.terminal"
-# Version is read from the native crate's manifest (the source of truth here).
-VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/phantom-app/Cargo.toml | head -n1)"
-VERSION="${VERSION:-0.0.0}"
+export BLOOD_OFFLINE=1
+VERSION="$(blood --frozen pkg info phantom | awk 'NR == 1 {print $2}')"
 COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo 'unknown')"
-
-note "Building ${PRODUCT_NAME} v${VERSION} (${COMMIT}) [native]..."
-cargo build --release -p phantom-app
-
 BIN_SRC="target/release/$BIN_NAME"
-[ -x "$BIN_SRC" ] || die "expected binary not found: $BIN_SRC"
+
+note "Building ${PRODUCT_NAME} v${VERSION} (${COMMIT})..."
+mkdir -p target/release
+blood --frozen build --release -o "$BIN_SRC"
 
 OS="$(uname -s)"
-
-# The release profile leaves symbols in place so Cargo never invokes the
-# rustup rust-objcopy helper (broken rpath for libLLVM.dylib on macOS).
-# Strip the shipped binary here so the install artifact is deterministic.
-if command -v strip >/dev/null 2>&1; then
-  case "$OS" in
-    Darwin) strip "$BIN_SRC" ;;
-    Linux) strip --strip-all "$BIN_SRC" ;;
-  esac
-else
-  warn "native strip tool unavailable; the install binary may retain symbols."
-fi
-
 case "$OS" in
   Darwin)
-    # Assemble a .app bundle around the binary by hand (cargo produces a plain
-    # executable, not a macOS bundle).
+    # Keep the bundle minimum in step with the deployment target of the executable.
+    MIN_MACOS="$(vtool -show-build "$BIN_SRC" | awk '$1 == "minos" { print $2 }')"
     APP_STAGE="target/native-bundle/$PRODUCT_NAME.app"
     note "Assembling ${PRODUCT_NAME}.app..."
     rm -rf "$APP_STAGE"
     mkdir -p "$APP_STAGE/Contents/MacOS" "$APP_STAGE/Contents/Resources"
     cp "$BIN_SRC" "$APP_STAGE/Contents/MacOS/$BIN_NAME"
     cp assets/icons/icon.icns "$APP_STAGE/Contents/Resources/icon.icns"
+    cp LICENSE "$APP_STAGE/Contents/Resources/LICENSE"
+    cp -R assets/licenses "$APP_STAGE/Contents/Resources/"
     cat > "$APP_STAGE/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -115,7 +98,7 @@ case "$OS" in
 	<key>CFBundleVersion</key>
 	<string>$VERSION</string>
 	<key>LSMinimumSystemVersion</key>
-	<string>10.13</string>
+	<string>$MIN_MACOS</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.developer-tools</string>
 	<key>NSHighResolutionCapable</key>
@@ -154,25 +137,25 @@ PLIST
     INSTALL_DIR="${INSTALL_DIR:-/Applications}"
     APP_DST="$INSTALL_DIR/$PRODUCT_NAME.app"
 
-    # Quit a running instance so we can replace it cleanly.
-    if pgrep -f "$PRODUCT_NAME.app/Contents/MacOS/" >/dev/null 2>&1; then
-      note "Quitting running ${PRODUCT_NAME}..."
-      osascript -e "tell application \"$PRODUCT_NAME\" to quit" >/dev/null 2>&1 || true
-      sleep 1
-      pkill -f "$PRODUCT_NAME.app/Contents/MacOS/" 2>/dev/null || true
-    fi
-
     note "Installing to ${APP_DST}..."
     mkdir -p "$INSTALL_DIR" 2>/dev/null || true
     if [ ! -d "$INSTALL_DIR" ] || [ ! -w "$INSTALL_DIR" ]; then
       die "$INSTALL_DIR is not writable. Re-run with INSTALL_DIR=\"\$HOME/Applications\" or use sudo."
     fi
-    rm -rf "$APP_DST"
-    # ditto preserves the bundle structure and the code signature; cp -R can mangle it.
-    ditto "$APP_STAGE" "$APP_DST"
-    # Locally built so there is normally no quarantine flag, but strip it anyway
-    # so the app never trips the "unidentified developer" prompt.
-    xattr -dr com.apple.quarantine "$APP_DST" 2>/dev/null || true
+    # Prepare the complete bundle before replacing the old one. A running
+    # terminal keeps its open executable and shells until the user quits.
+    replacement="$(mktemp -d "$INSTALL_DIR/.phantom.XXXXXXXX")"
+    ditto "$APP_STAGE" "$replacement/new.app"
+    if [ -e "$APP_DST" ] || [ -L "$APP_DST" ]; then
+      mv "$APP_DST" "$replacement/old.app"
+    fi
+    if ! mv "$replacement/new.app" "$APP_DST"; then
+      if [ -e "$replacement/old.app" ] || [ -L "$replacement/old.app" ]; then
+        mv "$replacement/old.app" "$APP_DST"
+      fi
+      die "Could not install the new application."
+    fi
+    rm -rf "$replacement"
 
     CLI_INSTALL_DIR="${CLI_INSTALL_DIR:-$HOME/.local/bin}"
     cli_dst="$CLI_INSTALL_DIR/$BIN_NAME"
@@ -206,13 +189,18 @@ PLIST
 
     INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
     mkdir -p "$INSTALL_DIR"
-    bin_dst="$INSTALL_DIR/$BIN_NAME"
+    bin_dst="$(cd "$INSTALL_DIR" && pwd)/$BIN_NAME"
+    case "$bin_dst" in
+      *'='*|*[[:cntrl:]]*) die "Choose a Linux install path without '=' or control characters." ;;
+    esac
     note "Installing binary to ${bin_dst}..."
     install -m 0755 "$BIN_SRC" "$bin_dst"
 
     data_dir="${XDG_DATA_HOME:-$HOME/.local/share}"
     applications_dir="$data_dir/applications"
-    mkdir -p "$applications_dir"
+    mkdir -p "$applications_dir" "$data_dir/licenses/phantom/blood"
+    install -m 0644 LICENSE "$data_dir/licenses/phantom/"
+    install -m 0644 assets/licenses/blood/* "$data_dir/licenses/phantom/blood/"
 
     # Install the icon at every size we ship, into the hicolor theme.
     declare -A icons=(
@@ -232,8 +220,15 @@ PLIST
     # Install the .desktop entry, pointing Exec at the binary we just installed.
     desktop_dst="$applications_dir/$BIN_NAME.desktop"
     note "Installing desktop entry to ${desktop_dst}..."
-    sed "s|^Exec=.*|Exec=$bin_dst|" \
-      crates/phantom-app/linux/phantom.desktop > "$desktop_dst"
+    # The desktop entry parser unescapes the string once, then parses the
+    # quoted command and expands percent codes. Keep the path out of sed code.
+    executable=$(printf '%s\n' "$bin_dst" | sed 's/["`$\\]/\\&/g; s/\\/\\\\/g; s/%/%%/g')
+    while IFS= read -r line; do
+      case "$line" in
+        Exec=*) printf 'Exec="%s"\n' "$executable" ;;
+        *) printf '%s\n' "$line" ;;
+      esac
+    done < assets/linux/phantom.desktop > "$desktop_dst"
     chmod 0644 "$desktop_dst"
 
     if command -v update-desktop-database >/dev/null 2>&1; then

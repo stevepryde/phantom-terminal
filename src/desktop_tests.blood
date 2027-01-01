@@ -1,0 +1,491 @@
+namespace phantom
+
+priv fn close_fixture(move r: Runtime) needs { std.sys.Process, StoreSys, pty.PtySys, std.os.Libc } {
+    let store = r.retire_all()
+    store.close()
+}
+
+// A non-login child keeps the PTY open without reading user startup files.
+priv fn desktop_fixture(root: str, retiring: std.sync.Channel<pty.Pty>) -> Runtime
+    needs { std.os.Libc, StoreSys } fails { Error } {
+    let store = open_store_at("$root/session", true)?
+    errdefer Store.close(move store)
+    let _ = store.save_config_if_current(.None, AppConfig {
+        shell_profiles: [ShellProfile { id: "default", name: "Echo", command: "/bin/cat", cwd: .Some(root.clone()) }]
+    })?
+    Runtime { store: move store, retiring: retiring.sink() }
+}
+
+test "restoring an existing session is read-only and later tab changes preserve identities" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, StoreSys, DirectorySys, pty.PtySys, ui.WindowHost } {
+        let temp = store_fixture()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let retiring = std.sync.Channel.unbounded<pty.Pty>()
+        defer retiring.close_drain { move child => { let _ = child.close() } }
+        let r = desktop_fixture(temp.path(), retiring)?
+        defer close_fixture(move r)
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let path = canonical_dir(temp.path())?
+        r.store.save_tabs([
+            TabRecord { id: "0", cwd: path.clone(), title: "Build", created_at: "2025-05-17" },
+            TabRecord { id: "3", cwd: path.clone(), title: "Tests", is_active: true, shell_profile_id: "default" }
+        ])?
+        let watcher = open_store_at("$path/session", false)?
+        defer Store.close(move watcher)
+        let d = load_settings(mut r.store, true)?
+        defer d.stop_watches()
+        let version = sql_scalar(watcher.db, "PRAGMA data_version")?
+        r.start(mut d, sh, Launch { cwd: .None, remember_tabs: true })?
+        assert d.tabs[d.active].name() == "Tests"
+        d.persist_tabs(r.store)?
+        assert sql_scalar(watcher.db, "PRAGMA data_version")? == version
+        r.open_tab(mut d, sh, .Shell { cwd: path })?
+        r.reorder(mut d, 2, 0)
+        d.persist_tabs(r.store)?
+        let tabs = r.store.load_tabs()?
+        assert tabs.len() == 3 && tabs[0].is_active
+        assert !tabs[0].id.is_empty() && tabs[0].id != "3" && tabs[0].id != "0"
+        assert tabs[1].id == "0" && tabs[1].created_at == "2025-05-17"
+        assert tabs[2].id == "3" && tabs[2].shell_profile_id == "default"
+        assert sql_scalar(watcher.db, "SELECT count(*) FROM tabs WHERE shell_profile_id IS NULL")? == 2
+    }
+}
+
+priv fn Runtime.test_keys(mut r: Runtime, mut d: Desk, mut sh: ui.Window, mut scene: ui.Scene<Msg>,
+                          keys: str, cmd: bool = false)
+    needs { std.sys.Process, std.os.Libc, DirectorySys, std.sys.Env, std.sys.Fs, std.sys.Clock, pty.PtySys, ui.WindowHost, StoreSys } {
+    for c in keys.chars() {
+        let code: u32 = c
+        let key = cmd || code < 33
+        r.route(mut d, mut sh, mut scene, ui.engine.HostEvent {
+            kind: if key { ui.engine.EV_KEY } else { ui.engine.EV_TEXT },
+            mods: if cmd { 1 } else { 0 },
+            a: if key { code.to_i32() } else { 0 },
+            b: if key { 0 } else { code.to_i32() }, t_ns: 0
+        })
+    }
+}
+
+test "rapid input in one native batch edits Find then renames the active tab from the palette" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, StoreSys, DirectorySys, pty.PtySys, ui.WindowHost } {
+        let temp = store_fixture()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let retiring = std.sync.Channel.unbounded<pty.Pty>()
+        defer retiring.close_drain { move child => { let _ = child.close() } }
+        let r = desktop_fixture(temp.path(), retiring)?
+        defer close_fixture(move r)
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let d = load_settings(mut r.store, true)?
+        defer d.stop_watches()
+        r.start(mut d, sh, Launch { cwd: .None, remember_tabs: true })?
+        let scene = ui.Scene.open<Msg>(1024, d.width, d.height)
+        defer scene.close()
+        scene.prefer(.Instant)
+        present(mut d, mut sh, mut scene)
+        r.test_keys(mut d, mut sh, mut scene, "f", true)
+        r.test_keys(mut d, mut sh, mut scene, "workspace")
+        assert d.tabs[d.active].find.query == "workspace"
+        r.test_keys(mut d, mut sh, mut scene, "\x1b")
+        r.test_keys(mut d, mut sh, mut scene, "k", true)
+        r.test_keys(mut d, mut sh, mut scene, "rename\rBuild output\r")
+        assert d.overlay is .None && !d.tabs[d.active].out.pending()
+        d.persist_tabs(r.store)?
+        assert r.store.load_tabs()?[0].title == "Build output"
+    }
+}
+
+test "a click on the first visible prompt selects its real row including after a screen switch" {
+    let term = vt.Terminal.new(4, 30)
+    term.feed_str("\r\nworkspace $ ")
+    let find = Find.open(term)
+    let t = Tab {
+        id: 1, record: TabRecord {}, term: move term, find: move find, return_to_shell: false,
+        fd: -1, wake: .None
+    }
+    let click = ui.InputEvent {
+        kind: .Down { button: .Left, clicks: 2 }, mods: ui.Mods {}, time_ns: 0,
+        x: 30.0, y: 14.0, rect: ui.Rect.new(0.0, 0.0, 300.0, 90.0)
+    }
+    t.render()
+    t.pointer(click, Metrics {}, false)?
+    assert copy_selection(t.term)? == "workspace"
+    t.term.feed_str("\x1b[?1049h\x1b[2;1Hstatus")
+    t.dirty = true
+    t.render()
+    t.pointer(click, Metrics {}, false)?
+    assert copy_selection(t.term)?.trim().is_empty()
+    click.y = 32.0
+    t.pointer(click, Metrics {}, false)?
+    assert copy_selection(t.term)? == "status"
+}
+
+test "Linux rejects a remote desktop fallback or a malformed bus address before opening the GUI" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("DISPLAY", ":0")
+        std.sys.Env.Test.set("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+        local_desktop()?
+        std.sys.Env.Test.set("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus;tcp:host=example.invalid")
+        assert (try local_desktop()).is_err()
+        std.sys.Env.Test.set_bytes("DBUS_SESSION_BUS_ADDRESS", [255])?
+        assert (try local_desktop()).is_err()
+        std.sys.Env.Test.unset("DBUS_SESSION_BUS_ADDRESS")
+        std.sys.Env.Test.set("DISPLAY", "example.invalid:0.0")
+        assert (try local_desktop()).is_err()
+    }
+}
+
+test "choosing a deploy operation is inert and Run binds the review to the unchanged file" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, StoreSys, DirectorySys, pty.PtySys, ui.WindowHost } {
+        let temp = store_fixture()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = canonical_dir(temp.path())?
+        let operation = std.text.repeat("p", 256)
+        let source = "name: example\noperation:\n  $operation:\n    stage: []\n"
+        let file = temp.join("deploy.yml")?
+        std.sys.write_text(file, source)?
+        let probe = temp.join("probe")?
+        // The profile just echoes the argument list, even if a real tool exists elsewhere on PATH.
+        launch_executable(probe, r#"if [ "$#" -eq 0 ]; then exec /bin/cat; fi
+printf '<%s>\n' "$@"
+"#)?
+        launch_executable(temp.join("spdeploy")?, "exit 1")?
+        let retiring = std.sync.Channel.unbounded<pty.Pty>()
+        defer retiring.close_drain { move child => { let _ = child.close() } }
+        let r = desktop_fixture(root, retiring)?
+        defer close_fixture(move r)
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let d = load_settings(mut r.store, true)?
+        defer d.stop_watches()
+        d.config.shell_profiles[0].command = probe
+        d.persist_config(mut r.store)?
+        r.start(mut d, sh, Launch { cwd: .None, remember_tabs: true })?
+        d.context = Context { id: d.tabs[0].id, directory: root.clone(), deploy: load_deploy(root)?, pending: true }
+        let patch = std.sys.EnvPatch.new().set("PATH", root) ?? fail Error { message: "Test path" }
+        provide { std.sys.Env.Overlay(move patch) } {
+            r.project(mut d, sh, 0, .ReviewDeploy)?
+            r.project(mut d, sh, 0, .TrustDeploy)?
+            assert !d.context.pending
+            let generation = d.context.generation
+            r.project(mut d, sh, generation, .DeployMenu)?
+            r.project(mut d, sh, generation, .SelectDeploy(0))?
+            assert d.tabs.len() == 1
+            std.sys.write_text(file, "$source# changed\n")?
+            assert (try r.project(mut d, sh, generation, .RunDeploy)).is_err()
+            assert d.tabs.len() == 1
+            std.sys.write_text(file, source)?
+            r.project(mut d, sh, generation, .RunDeploy)?
+            assert d.tabs.len() == 2
+            d.persist_tabs(r.store)?
+            assert r.store.load_tabs()?[1].title == operation
+            let .Some(child) = std.mem.take(mut r.children[1]) else { fail Error { message: "Missing deploy PTY" } }
+            defer { let _ = child.close() }
+            let output = child_output(mut child)?
+            assert output.ends_with("<$root/spdeploy>\n<--config>\n<$file>\n<--operation=$operation>\n")
+        }
+    }
+}
+
+test "a short drag within one host batch selects only the painted cells" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, StoreSys, DirectorySys, pty.PtySys, ui.WindowHost } {
+        let temp = store_fixture()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let retiring = std.sync.Channel.unbounded<pty.Pty>()
+        defer retiring.close_drain { move child => { let _ = child.close() } }
+        let r = desktop_fixture(temp.path(), retiring)?
+        defer close_fixture(move r)
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let d = load_settings(mut r.store, true)?
+        defer d.stop_watches()
+        r.start(mut d, sh, Launch { cwd: .None, remember_tabs: true })?
+        d.tabs[0].term.feed_str("inspect output")
+        let scene = ui.Scene.open<Msg>(1024, d.width, d.height)
+        defer scene.close()
+        scene.prefer(.Instant)
+        present(mut d, mut sh, mut scene)
+        let id = ui.key("root").child("shell").child("body").child("workspace").child("surface").child("terminal")
+        let rect = scene.rect_of(id) ?? fail Error { message: "Missing terminal." }
+        let ns: u64 = 0
+        for kind in [ui.engine.EV_DOWN, ui.engine.EV_MOVE, ui.engine.EV_UP] {
+            ns += 1_000_000
+            let col = if kind == ui.engine.EV_DOWN { 0.5 } else { 6.5 }
+            r.route(mut d, mut sh, mut scene, ui.engine.HostEvent {
+                kind, mods: 0, t_ns: ns,
+                a: ((rect.x + INSET + col * d.metrics.cell) * 16.0).to_i32(),
+                b: ((rect.y + INSET + d.metrics.line * 0.5) * 16.0).to_i32()
+            })
+        }
+        assert copy_selection(d.tabs[0].term)? == "inspect"
+        if std.os.target() is .Linux {
+            r.open_tab(mut d, sh, .Shell { cwd: temp.path().clone() })?
+            present(mut d, mut sh, mut scene)
+            r.route(mut d, mut sh, mut scene, ui.engine.HostEvent {
+                kind: ui.engine.EV_DOWN, mods: 2u32 << ui.engine.BUTTON_SHIFT, t_ns: ns + 1_000_000,
+                a: ((rect.x + 30.0) * 16.0).to_i32(), b: ((rect.y + 18.0) * 16.0).to_i32()
+            })
+            let .Some(child) = std.mem.take(mut r.children[1]) else { fail Error { message: "Missing paste PTY" } }
+            defer { let _ = child.close() }
+            d.tabs[1].out.flush(mut child)?
+            let echo = std.bytes.Bytes.new()
+            while echo.len() < 7 {
+                if child.read_within(mut echo, std.time.seconds(1))? == 0 { break }
+            }
+            assert echo.to_str()? == "inspect"
+        }
+    }
+}
+
+priv fn Runtime.test_drag(mut r: Runtime, mut d: Desk, mut sh: ui.Window, mut scene: ui.Scene<Msg>, from: ui.Rect, to: ui.Rect)
+    needs { std.sys.Process, std.os.Libc, DirectorySys, std.sys.Env, std.sys.Fs, std.sys.Clock, pty.PtySys, ui.WindowHost, StoreSys } {
+    let ns = std.perf.now_ns()
+    for kind in [ui.engine.EV_DOWN, ui.engine.EV_MOVE, ui.engine.EV_UP] {
+        ns += 5_000_000
+        let rect = if kind == ui.engine.EV_DOWN { from } else { to }
+        r.route(mut d, mut sh, mut scene, ui.engine.HostEvent {
+            kind, mods: 0, t_ns: ns,
+            a: ((rect.x + rect.w * 0.5) * 16.0).to_i32(),
+            b: ((rect.y + rect.h * 0.5) * 16.0).to_i32()
+        })
+    }
+    present(mut d, mut sh, mut scene)
+}
+
+test "native chrome routes clicks reordering and sidebar keyboard commands" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, StoreSys, DirectorySys, pty.PtySys, ui.WindowHost } {
+        let temp = store_fixture()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let retiring = std.sync.Channel.unbounded<pty.Pty>()
+        defer retiring.close_drain { move child => { let _ = child.close() } }
+        let r = desktop_fixture(temp.path(), retiring)?
+        defer close_fixture(move r)
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let d = load_settings(mut r.store, true)?
+        defer d.stop_watches()
+        r.start(mut d, sh, Launch { cwd: .None, remember_tabs: true })?
+        let scene = ui.Scene.open<Msg>(1024, d.width, d.height)
+        defer scene.close()
+        scene.prefer(.Instant)
+        present(mut d, mut sh, mut scene)
+        let first = d.tabs[0].id
+        let shell = ui.key("root").child("shell")
+        let bar = shell.child("tabs")
+        let add = scene.rect_of(bar.child("new")) ?? fail Error { message: "Missing new." }
+        r.test_drag(mut d, mut sh, mut scene, add, add)
+        assert d.tabs.len() == 2 && d.active == 1
+        let second = d.tabs[1].id
+        let a = scene.rect_of(bar.child("tab-$first").child("actions").child("body")) ?? fail Error { message: "Missing first." }
+        let b = scene.rect_of(bar.child("tab-$second").child("actions").child("body")) ?? fail Error { message: "Missing second." }
+        r.test_drag(mut d, mut sh, mut scene, a, a)
+        assert d.active == 0
+        r.test_drag(mut d, mut sh, mut scene, a, b)
+        assert d.tabs[1].id == first && d.active == 1
+        let old = d.right()
+        r.test_keys(mut d, mut sh, mut scene, "k", true)
+        r.test_keys(mut d, mut sh, mut scene, "focus context sidebar\r")
+        assert d.sidebar_focus
+        present(mut d, mut sh, mut scene)
+        assert scene.focused() == shell.child("body").child("workspace").child("surface").child("context").child("divider")
+        // The native host uses the platform-neutral Left key code on both systems.
+        r.route(mut d, mut sh, mut scene, ui.engine.HostEvent {
+            kind: ui.engine.EV_KEY, mods: 0, t_ns: std.perf.now_ns(), a: 63234, b: 0
+        })
+        assert d.right() > old
+        r.test_keys(mut d, mut sh, mut scene, "\t\x1b")
+        assert !d.sidebar_focus && !d.tabs[1].out.pending()
+    }
+}
+
+test "a missing profile executable preserves the saved tabs and can be repaired in Settings" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, StoreSys, DirectorySys, pty.PtySys, ui.WindowHost } {
+        let temp = store_fixture()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = canonical_dir(temp.path())?
+        let retiring = std.sync.Channel.unbounded<pty.Pty>()
+        defer retiring.close_drain { move child => { let _ = child.close() } }
+        let r = desktop_fixture(dir, retiring)?
+        defer close_fixture(move r)
+        r.store.save_tabs([
+            TabRecord { id: "old", title: "Workspace", cwd: dir.clone(), is_active: true },
+            TabRecord { id: "other", title: "Logs", cwd: dir.clone(), shell_profile_id: "log" }
+        ])?
+        let d = load_settings(mut r.store, true)?
+        defer d.stop_watches()
+        d.config.shell_profiles[0].command = "$dir/removed-executable"
+        d.config.shell_profiles.push(ShellProfile { id: "log", name: "Logs", command: "/bin/cat" })
+        d.persist_config(mut r.store)?
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        r.start(mut d, sh, Launch { cwd: .None, remember_tabs: true })?
+        assert r.children[0].is_none() && r.children[1].is_some() && d.active == 0
+        d.activate(1)
+        d.persist_tabs(r.store)?
+        let stored = r.store.load_tabs()?
+        assert stored.len() == 2 && stored[0].id == "old" && stored[0].title == "Workspace"
+        assert stored[1].is_active && stored[1].id == "other"
+        d.activate(0)
+        r.handle(mut d, mut sh, .Profiles)?
+        r.handle(mut d, mut sh, .Edit(.EditProfile(0)))?
+        r.handle(mut d, mut sh, .Edit(.Profile(.Program("/bin/cat"))))?
+        d.dismiss()
+        r.handle(mut d, mut sh, .Retry(d.tabs[0].id))?
+        let .Some(child) = r.children[0] else { fail Error { message: "Shell did not reopen" } }
+        assert child_directory(child.process_id().raw()) == .Some(dir.clone())
+        assert d.tabs[0].problem.is_empty() && d.tabs[0].name() == "Workspace"
+    }
+}
+
+test "temporary window visits merge with pending local history but never overwrite a profile edit" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, DirectorySys, StoreSys } {
+        let temp = store_fixture()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = canonical_dir(temp.path())?
+        let a = open_store_at("$root/session", true)?
+        defer Store.close(move a)
+        let b = open_store_at("$root/session", false)?
+        defer Store.close(move b)
+        let owner = load_settings(mut a, true)?
+        owner.visit(root)
+        owner.persist_config(mut a)?
+        let other = load_settings(mut b, false)?
+        owner.visit(root)
+        other.visit(root)
+        other.visit("/tmp")
+        other.persist_config(mut b)?
+        owner.config.font_size = 18
+        owner.persist_config(mut a)?
+        let visible = load_settings(mut b, false)?
+        let entries = visible.config.context_actions.directory_history
+        assert entries.len() == 2 && entries[0].path == root && entries[0].visit_count == 3
+        assert entries[1].path == "/tmp" && visible.config.font_size == 18
+        owner.config.shell_profiles[0].command = "/bin/cat"
+        owner.persist_config(mut a)?
+        visible.visit("/var")
+        assert (try visible.persist_config(mut b)).is_err()
+        let final = parse_config(a.load_config()? ?? "")?
+        assert final.shell_profiles[0].command == "/bin/cat"
+    }
+}
+
+test "the vertical rail follows keyboard tab changes without undoing manual scrolling" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, StoreSys, DirectorySys, pty.PtySys, ui.WindowHost } {
+        let temp = store_fixture()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let retiring = std.sync.Channel.unbounded<pty.Pty>()
+        defer retiring.close_drain { move child => { let _ = child.close() } }
+        let r = desktop_fixture(temp.path(), retiring)?
+        defer close_fixture(move r)
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let d = load_settings(mut r.store, false)?
+        defer d.stop_watches()
+        d.config.tab_layout = "vertical"
+        d.height = 340.0
+        let scene = ui.Scene.open<Msg>(1024, d.width, d.height)
+        defer scene.close()
+        scene.prefer(.Instant)
+        for _ in 0..11 { r.open_tab(mut d, sh, .Shell {})? }
+        present(mut d, mut sh, mut scene)
+        let list = ui.key("root").child("shell").child("body").child("rail").child("list")
+        let area = scene.rect_of(list) ?? fail Error { message: "Missing tab list" }
+        let last = list.child("tab-${d.tabs[10].id}")
+        let bottom = scene.rect_of(last) ?? fail Error { message: "Missing last tab" }
+        assert bottom.y >= area.y && bottom.y + bottom.h <= area.y + area.h
+        let _ = scene.set_host_scroll(list, 0.0, .Settled, std.perf.now_ns())
+        d.wake_cursor()
+        present(mut d, mut sh, mut scene)
+        let away = scene.rect_of(last) ?? fail Error { message: "Missing last tab" }
+        assert away.y > area.y + area.h
+        r.test_keys(mut d, mut sh, mut scene, "9", true)
+        present(mut d, mut sh, mut scene)
+        let ninth = scene.rect_of(list.child("tab-${d.tabs[8].id}")) ?? fail Error { message: "Missing ninth tab" }
+        assert d.active == 8 && ninth.y + ninth.h <= area.y + area.h
+        r.test_keys(mut d, mut sh, mut scene, "1", true)
+        present(mut d, mut sh, mut scene)
+        let first = scene.rect_of(list.child("tab-${d.tabs[0].id}")) ?? fail Error { message: "Missing first tab" }
+        assert d.active == 0 && first.y >= area.y && first.y + first.h <= area.y + area.h
+    }
+}
+
+// Read what a TUI actually received. A child which is idle until a resize
+// cannot wake the app just to request that the outbound report be flushed.
+priv fn await_line(mut r: Runtime, mut d: Desk, sh: ui.Window, text: str)
+    needs { std.os.Libc, DirectorySys, std.sys.Env, std.sys.Fs, pty.PtySys, ui.WindowHost } fails { Error } {
+    let until = std.perf.now_ns() + 3_000_000_000
+    while !d.exiting && std.perf.now_ns() < until {
+        d.tabs[0].readable = true
+        r.pump_tabs(mut d, sh, std.perf.now_ns())
+        if d.exiting { break }
+        if d.tabs[0].term.format_plain(10).contains(text) { return }
+        let _ = std.os.term_poll(d.tabs[0].fd, std.os.POLLIN, 30)
+    }
+    fail Error { message: "Did not receive the expected PTY output: $text" }
+}
+
+test "an idle TUI receives in-band resize and Kitty keys, then the next shell gets ordinary input" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, StoreSys, DirectorySys, pty.PtySys, ui.WindowHost } {
+        let temp = store_fixture()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = canonical_dir(temp.path())?
+        let retiring = std.sync.Channel.unbounded<pty.Pty>()
+        defer retiring.close_drain { move child => { let _ = child.close() } }
+        let r = desktop_fixture(dir, retiring)?
+        defer close_fixture(move r)
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let d = load_settings(mut r.store, false)?
+        defer d.stop_watches()
+        d.config.shell_profiles.push(ShellProfile {
+            id: "tui", name: "Protocol reader", command: "/bin/bash", cwd: .Some(dir.clone()),
+            args: ["--noprofile", "--norc", "-c", r#"stty raw -echo
+printf '\033[?2048h\033[>8u\033[?25l'
+IFS= read -r -d t first
+printf 'Ready\r\n'
+IFS= read -r -d t report
+actual=$(stty size)
+reported=$(printf '%s' "$report" | cut -d ';' -f2,3 | tr ';' ' ')
+if [ "$actual" = "$reported" ] && [ "$first" != "$report" ]; then printf 'Resized\r\n'; fi
+dd bs=1 count=14 2>/dev/null | od -An -tx1 | tr -d ' '
+printf '\033[>10uEvents\r\n'
+dd bs=1 count=23 2>/dev/null | od -An -tx1 | tr -d ' \n'
+exec /bin/cat"#]
+        })
+        r.open_tab(mut d, sh, .Shell { profile_id: "tui" })?
+        await_line(mut r, mut d, sh, "Ready")?
+        d.tabs[0].render()
+        assert d.ime_cursor().active != 0
+        d.width -= 128.0
+        r.resize(mut d)?
+        await_line(mut r, mut d, sh, "Resized")?
+        d.tabs[0].commit("a", false, .Press)?
+        d.tabs[0].commit("A", false, .Press)?
+        d.tabs[0].commit("é", true, .Press)?
+        // CSI 97 u, CSI 97 ; 2 u, then a UTF-8 composed character.
+        await_line(mut r, mut d, sh, "1b5b3937751b5b39373b3275c3a9")?
+        await_line(mut r, mut d, sh, "Events")?
+        r.open_tab(mut d, sh, .Shell {})?
+        let scene = ui.Scene.open<Msg>(1024, d.width, d.height)
+        defer scene.close()
+        let repeat = ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: ui.engine.MOD_REPEAT, a: 0, b: 98, t_ns: 0 }
+        let up = ui.engine.HostEvent { kind: ui.engine.EV_KEY_UP, mods: 0, a: 98, b: 0, t_ns: 0 }
+        r.test_keys(mut d, mut sh, mut scene, "b")
+        d.activate(0)
+        r.route(mut d, mut sh, mut scene, repeat)
+        r.route(mut d, mut sh, mut scene, up)
+        r.test_keys(mut d, mut sh, mut scene, "b")
+        r.route(mut d, mut sh, mut scene, repeat)
+        r.route(mut d, mut sh, mut scene, up)
+        // Only the fresh b press, repeat and release belong to the first
+        // child's input stream. The old b started in a different tab.
+        await_line(mut r, mut d, sh, "1b5b3938751b5b39383b313a32751b5b39383b313a3375")?
+        d.tabs[0].record.shell_profile_id = ""
+        d.tabs[0].return_to_shell = true
+        r.resume_shell(mut d, sh, 0)?
+        d.tabs[0].commit("hello", true, .Press)?
+        d.tabs[0].commit("z", false, .Press)?
+        await_line(mut r, mut d, sh, "helloz")?
+    }
+}

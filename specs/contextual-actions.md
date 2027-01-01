@@ -109,7 +109,7 @@ validated-execution posture.
   description`, falling back to `name` when no description exists.
   Dispatch uses the validated operation name and the current directory's
   `deploy.yml`.
-- **CTX-027 (correctness):** Errors and other global notices render in egui's
+- **CTX-027 (correctness):** Errors and other global notices render in the native scene's
   topmost layer after every panel, sidebar, palette, and popup. Contextual UI
   must never obscure an error.
 - **CTX-028 (correctness):** Explicit contextual programs run only after the
@@ -133,7 +133,7 @@ validated-execution posture.
   unsupported YAML, or task cwd that is missing or escapes the canonical root
   must produce a concise error and a non-zero process exit status.
 - **CTX-032 (architecture, non-negotiable):** Every feature that creates a tab
-  MUST use the app's single `NewTabRequest` -> `spawn_new_tab` pipeline. That
+  MUST use the app's single `NewTabRequest` → `Runtime.open_tab` pipeline. That
   pipeline first resolves the same stored, validated shell profile used by
   Ctrl+T, then constructs the PTY, emulator, tab state, persistence, focus,
   cwd polling, and contextual discovery. Sidebar tasks, Deploy, directory
@@ -186,7 +186,7 @@ a shell command string. Omitting `run` opens the default validated shell.
   same states. Disabled plugins remain undiscovered and hidden.
 - **AC-CTX-E:** A `deploy.yml` fixture first presents every current-directory
   non-submenu operation for an explicit trust decision and does not list nested
-  submenu files. After trust, selecting one launches fixed spdeploy argv
+  submenu files. After trust, selecting an operation and pressing Run launches fixed spdeploy argv
   without `--no-ui` or `--yes`, preserves the interactive TTY presentation,
   and does not bypass spdeploy confirmations. A root or transitive source
   change disables launch until the new graph is reviewed and trusted.

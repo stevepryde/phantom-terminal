@@ -1,73 +1,78 @@
 # Architecture
 
-## Confirmed boundaries
+## Native application
 
-- `phantom-core` owns validated configuration, project-manifest parsing and
-  trust records, filesystem discovery, and process launch specifications.
-- `phantom-app` owns active-tab context, the built-in contextual plugin
-  registry, background discovery orchestration, egui presentation, and action
-  dispatch. Its binary entrypoint also owns non-GUI CLI routing and installation
-  of application-bundled agent assets.
-- `phantom-gfx` remains responsible only for terminal rendering. Contextual
-  controls are an egui right sidebar below full-width titlebar chrome; its
-  measured width reduces only the terminal grid while the backdrop renderer
-  retains the full underlying pane.
-- Context plugins are compiled-in Rust modules with typed discovery and action
-  results. They are not dynamic libraries and cannot introduce network access.
+Phantom is one Blood 0.0.29 package. `phantom.main` routes command-line work
+before opening a database or a native window. A GUI launch uses the built-in
+Blood `ui` host, with AppKit and Metal on macOS and the Wayland or X11 host
+and Vulkan on Linux.
 
-## Execution trust boundary
+Blood's `pty` and `vt` packages provide child processes, terminal state, input
+encoding, selection and snapshots. They expose the interfaces needed by the
+native grid without a separate emulator ABI or a second renderer. The app does
+not link Alacritty or libghostty. A change of engine must preserve scrollback
+coordinates, the PTY ownership model and the no-network policy.
 
-Mutable project files are inert until approved. `.phantom.yml` is parsed and
-validated into a typed proposal. Trust binds the canonical project root and a
-copy of the exact bounded manifest source to stored, validated task definitions.
-Changed bytes invalidate trust before any task can launch.
+## Terminal loop
 
-Project tasks and built-in integrations launch direct executable/argument
-vectors. They never pass project text through `sh -c`. Context providers never
-inject synthesized commands into an existing PTY: directory navigation creates
-an ordinary shell tab rooted at a re-canonicalized history path, and frequent
-commands are non-interactive manual references. Selecting an action is always
-explicit; discovery itself remains read-only.
+1. `Runtime` owns the SQLite store, PTY handles, editor launches and I/O buffers.
+   `Desk` owns display state and a `Tab` per live terminal. Each tab has a
+   stable interaction identity separate from its remembered database identity.
+2. Host descriptor notifications wake bounded, nonblocking PTY reads. Input and
+   device replies use a FIFO with separate limits. Partial writes resume at the
+   same byte. Only terminal protocol replies and the bell are acted on from
+   the VT event stream. Child cleanup runs outside the window loop. A tab
+   whose shell failed to start keeps its record and can retry without a PTY.
+3. Background tabs advance their terminal state without drawing. Visible output
+   is coalesced to the display cadence. Input and direct UI changes can request
+   an immediate frame. A snapshot supplies styled cells, wide glyphs and cursor
+   coordinates. Native text runs share metrics with hit testing, IME placement,
+   the scrollbar and selection. The backdrop extends under the context sidebar.
+4. Native controls emit typed messages. An active field owns its text and IME
+   events. The terminal receives keyboard input while the sidebar is idle.
+   Changing input targets clears pending composition and held keys. A task
+   cannot pass a keyboard mode, a partial escape sequence or queued input to
+   its replacement shell.
+   Search works in bounded slices over the active screen and in-memory history.
+   Matches and ordinary selections have separate paint state.
 
-The context validator is a read-only projection of this boundary. It calls the
-same `phantom-core` manifest loading and trust-binding validation used before
-launch, but discards the resulting typed value. It cannot grant trust or reach
-the PTY manager.
+## Execution authority
 
-## Bundled agent assets
+`spawn_shell` validates the full configuration and resolves a stored shell
+profile. A blank command uses the login account's shell. A task also requires
+a validated proposal bound to the exact bounded `.phantom.yml` bytes and
+canonical directory. A task cannot escape the project through a cwd symlink.
+The CLI validator uses the same loader and discards the proposal.
 
-The `phantom-app` crate embeds the complete `phantom-workflows` skill at compile
-time. The CLI installer performs local filesystem writes only and never fetches
-skill content from the network. Codex and Claude receive identical `SKILL.md`
-instructions; product-specific metadata may be ignored by clients that do not
-consume it. Installed skill files are an authoring aid only: they can create or
-update `.phantom.yml`, but only Phantom's existing review and exact-source trust
-flow can authorize execution.
+Background discovery carries a generation, tab ID and directory. The window
+discards obsolete results. A user action rechecks the child directory before
+using the proposal. A task launch rechecks stored trust and reloads the
+manifest. The deployment provider asks for separate, in-memory approval of
+the local source graph. It resolves `spdeploy` independently and validates
+the selected operation again on Run. Discovery does not execute project code.
 
-## State and data flow
+The only shell source used for task startup is a constant login-shell adapter.
+The program, arguments and environment assignments are separate positional
+arguments. Contextual actions always open new PTYs. Completed tasks return to
+a normal shell. Restoring a tab never repeats a task.
 
-1. Active-tab cwd changes schedule background discovery with a generation id.
-2. Enabled built-in providers inspect only the exact current directory.
-3. Stale generation results are discarded.
-4. Egui renders the resulting sections in a non-modal right sidebar and reports
-   its measured physical width to terminal layout.
-5. User actions are returned as typed outcomes to `App` for revalidation and
-   dispatch.
-6. Global/plugin/sidebar/section preferences, bounded directory history, and
-   trusted task records persist in the validated `AppConfig` JSON already stored
-   by `SessionStore`.
+## Storage and distribution
 
-## Invariants
+The OS lock and SQLite store enforce [single ownership](session-persistence.md).
+A normal launch acquires the lock before opening the store. An explicit
+`--cwd` window shares validated settings while bypassing remembered tabs.
+The store protects the database and its sidecars, enables secure deletion and
+uses transactions for changes. Restore preserves existing tab IDs and nullable
+profile choices. A settings write compares the last observed stored value to
+avoid overwriting another window's changes. A competing directory visit or
+window resize can be reconciled without accepting a new launch authority.
+Invalid settings are backed up alongside the existing config, keeping the
+five latest recoveries. A rejected record larger than 1 MiB stays in place,
+with settings writes disabled. Tab persistence remains independent.
 
-- Discovery never executes project code.
-- Trust is invalid after a manifest content or canonical-root change.
-- Relative manifest paths cannot escape the canonical project root, including
-  through symlinks.
-- A disabled plugin performs no discovery and renders no section.
-- An idle contextual sidebar does not capture terminal keyboard input.
-- Context task tabs are not restored as executable tasks after restart.
-- Spdeploy discovery descriptor-safely reads the bounded, sorted, root-relative
-  full transitive graph of typed nested deploy configs. Operations remain inert
-  until that exact graph and canonical root are stored as trusted. Dispatch
-  rechecks persisted trust and rereads the graph before using the fixed
-  spdeploy executable/flag shape; discovery never invokes a process.
+The [bundled skill](skill-distribution.md) is embedded in the executable.
+Installation writes only selected local agent directories. It cannot grant
+trust, execute project tasks or fetch content. The native installers use
+the pinned toolchain, cached package graph and local assets. Local checks
+inspect both package grants and native imports. No network capability is
+granted to the application.

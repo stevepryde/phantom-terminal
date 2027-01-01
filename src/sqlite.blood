@@ -1,0 +1,140 @@
+namespace phantom
+
+// SQLite owns the native handles. Keep operations on the UI thread, and close
+// each statement before releasing its database. No callbacks or SQL extensions.
+pub extern service StoreSys {
+    fn euid() -> u32 = "geteuid"
+    @target(os: "macos")
+    fn empty_acl(count: i32) -> u64 = "acl_init"
+    @target(os: "macos")
+    fn set_acl(fd: i32, acl: u64, kind: i32) -> i32 = "acl_set_fd_np"
+    @target(os: "macos")
+    fn free_acl(acl: u64) -> i32 = "acl_free"
+
+    fn open(path: std.ffi.CStr, mut db: u64, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2"
+    fn close(db: u64) -> i32 = "sqlite3_close_v2"
+    fn read_only(db: u64, name: std.ffi.CStr) -> i32 = "sqlite3_db_readonly"
+    fn timeout(db: u64, ms: i32) -> i32 = "sqlite3_busy_timeout"
+    fn limit(db: u64, category: i32, value: i32) -> i32 = "sqlite3_limit"
+    fn prepare(db: u64, sql: std.ffi.CStr, bytes: i32, mut stmt: u64, tail: u64) -> i32 = "sqlite3_prepare_v2"
+    fn finalize(stmt: u64) -> i32 = "sqlite3_finalize"
+    fn step(stmt: u64) -> i32 = "sqlite3_step"
+    fn reset(stmt: u64) -> i32 = "sqlite3_reset"
+    fn bind_text(stmt: u64, index: i32, text: std.ffi.CStr, bytes: i32, destructor: i64) -> i32 = "sqlite3_bind_text"
+    fn bind_int(stmt: u64, index: i32, value: i64) -> i32 = "sqlite3_bind_int64"
+    fn column_type(stmt: u64, index: i32) -> i32 = "sqlite3_column_type"
+    fn column_int(stmt: u64, index: i32) -> i64 = "sqlite3_column_int64"
+    fn column_text(stmt: u64, index: i32) -> Option<std.ffi.CStr> = "sqlite3_column_text"
+    fn column_bytes(stmt: u64, index: i32) -> i32 = "sqlite3_column_bytes"
+    fn blob_open(db: u64, name: std.ffi.CStr, table: std.ffi.CStr, column: std.ffi.CStr, row: i64, writable: i32, mut blob: u64) -> i32 = "sqlite3_blob_open"
+    fn blob_size(blob: u64) -> i32 = "sqlite3_blob_bytes"
+    fn blob_read(blob: u64, @ptr mut out: [u8], bytes: i32, offset: i32) -> i32 = "sqlite3_blob_read"
+    fn blob_close(blob: u64) -> i32 = "sqlite3_blob_close"
+}
+
+priv fn sql_check(code: i32) fails { Error } {
+    if code != 0 { fail Error { message: "Session database error ($code)" } }
+}
+
+priv fn sql_close(db: u64) needs { StoreSys } {
+    let _ = StoreSys.close(db)
+}
+
+priv fn sql_open(path: str) -> u64 needs { StoreSys } fails { Error } {
+    let db: u64 = 0
+    // SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW. Creation belongs to
+    // openat under the checked directory, never SQLite's path-based VFS.
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) ?? fail Error { message: "Invalid session database path" }
+        let code = StoreSys.open(name, mut db, 0x01000002, 0)
+        if code != 0 || db == 0 {
+            if db != 0 { sql_close(db) }
+            fail Error { message: "Cannot open session database ($code)" }
+        }
+    }
+    errdefer sql_close(db)
+    if StoreSys.read_only(db, c"main") != 0 {
+        fail Error { message: "Session database is read-only" }
+    }
+    sql_check(StoreSys.timeout(db, 2000))?
+    db
+}
+
+priv linear struct SqlStatement {
+    priv raw: u64
+}
+
+priv fn sql_prepare(db: u64, sql: str) -> SqlStatement needs { StoreSys } fails { Error } {
+    provide { std.mem.Arena } {
+        let text = std.ffi.CStr.from_str(sql) ?? fail Error { message: "Invalid database statement" }
+        let raw: u64 = 0
+        sql_check(StoreSys.prepare(db, text, -1, mut raw, 0))?
+        if raw == 0 { fail Error { message: "Missing database statement" } }
+        SqlStatement { raw }
+    }
+}
+
+priv fn sql_finalize(move stmt: SqlStatement) needs { StoreSys } {
+    let SqlStatement { raw } = move stmt
+    let _ = StoreSys.finalize(raw)
+}
+
+priv fn sql_next(stmt: SqlStatement) -> bool needs { StoreSys } fails { Error } {
+    let code = StoreSys.step(stmt.raw)
+    match code {
+        100 => true,
+        101 => false,
+        _ => fail Error { message: "Session database query failed ($code)" },
+    }
+}
+
+priv fn sql_exec(db: u64, sql: str) needs { StoreSys } fails { Error } {
+    let stmt = sql_prepare(db, sql)?
+    defer sql_finalize(move stmt)
+    while sql_next(stmt)? {}
+}
+
+priv fn sql_rollback(db: u64) needs { StoreSys } {
+    sql_exec(db, "ROLLBACK") ?? ()
+}
+
+priv fn sql_bind(stmt: SqlStatement, at: i32, text: str) needs { StoreSys } fails { Error } {
+    provide { std.mem.Arena } {
+        let value = std.ffi.CStr.from_str(text) ?? fail Error { message: "Invalid session text" }
+        // SQLITE_TRANSIENT copies the text before this arena is released.
+        sql_check(StoreSys.bind_text(stmt.raw, at, value, -1, -1))?
+    }
+}
+
+priv fn sql_int(stmt: SqlStatement, at: i32) -> i64 needs { StoreSys } fails { Error } {
+    if StoreSys.column_type(stmt.raw, at) != 1 { fail Error { message: "Invalid session integer" } }
+    StoreSys.column_int(stmt.raw, at)
+}
+
+priv fn sql_text(stmt: SqlStatement, at: i32, max_bytes: u64, nullable: bool = false) -> str
+    needs { StoreSys } fails { Error } {
+    let kind = StoreSys.column_type(stmt.raw, at)
+    if nullable && kind == 5 { return "" }
+    if kind != 3 { fail Error { message: "Invalid session text" } }
+    let .Some(text) = StoreSys.column_text(stmt.raw, at) else {
+        fail Error { message: "Cannot read session text" }
+    }
+    // column_bytes includes embedded NULs. Reject before converting to str
+    // so a stored profile id or path cannot be silently truncated.
+    let size = StoreSys.column_bytes(stmt.raw, at)
+    if size < 0 || size.to_u64() > max_bytes || text.len() != size.to_u64() {
+        fail Error { message: "Invalid session text length" }
+    }
+    text.to_str() ?? fail Error { message: "Session text is not UTF-8" }
+}
+
+priv fn sql_scalar(db: u64, sql: str) -> i64 needs { StoreSys } fails { Error } {
+    let stmt = sql_prepare(db, sql)?
+    defer sql_finalize(move stmt)
+    if !sql_next(stmt)? { fail Error { message: "Missing database result" } }
+    sql_int(stmt, 0)?
+}
+
+priv fn sql_blob_close(blob: u64) needs { StoreSys } {
+    let _ = StoreSys.blob_close(blob)
+}

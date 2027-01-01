@@ -1,0 +1,175 @@
+namespace phantom
+
+fn Desk.ime_cursor(d: Desk) -> ui.ImeCursor {
+    if !d.focused || d.sidebar_focus || !d.tabs[d.active].problem.is_empty() { return ui.ImeCursor.inactive() }
+    let tab = d.tabs[d.active]
+    let (y, col) = ime_cell(tab.term, tab.frame)
+    let rect = ui.Rect.new(d.left() + INSET + col.to_f32() * d.metrics.cell,
+                            d.top() + INSET + y.to_f32() * d.metrics.line, d.metrics.cell, d.metrics.line)
+    ui.ImeCursor.at(rect, 0, 0)
+}
+
+fn present(mut d: Desk, mut sh: ui.Window, mut scene: ui.Scene<Msg>, offscreen: bool = false)
+    needs { ui.WindowHost } {
+    if d.exiting { return }
+    if d.reset_ime {
+        d.reset_ime = false
+        let _ = sh.set_ime_cursor(ui.ImeCursor.inactive())
+    }
+    if d.changed {
+        d.changed = false
+        d.tabs[d.active].render(scene.display_hz())
+        scene.invalidate()
+    }
+    let kind = scene.step_host(d, mut sh)
+    if d.reveal_row {
+        d.reveal_row = false
+        if show_active_row(d, mut scene) {
+            let next = scene.step_host(d, mut sh)
+            if !(next is .Idle) { kind = next }
+        }
+    }
+    if !d.focus.is_none() {
+        let id = d.focus
+        d.focus = ui.Id.none()
+        scene.input(mut d, .Focus { id })
+        if d.select_all {
+            scene.input(mut d, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } })
+            d.select_all = false
+        }
+        let next = scene.step_host(d, mut sh)
+        if !(next is .Idle) { kind = next }
+    }
+    if offscreen {
+        let _ = sh.present_offscreen(mut scene, kind, false)
+    } else {
+        let _ = sh.present(mut scene, kind, scene.wants_frame())
+        let _ = sh.set_cursor(scene.cursor())
+        if d.overlay is .None {
+            let _ = sh.set_ime_cursor(d.ime_cursor())
+        }
+    }
+}
+
+fn Desk.stop_watches(mut d: Desk) needs { ui.WindowHost } {
+    for t in mut d.tabs { t.unwatch() }
+}
+
+priv fn desktop(mut r: Runtime, launch: Launch, requests: std.sync.Channel<Probe>, results: std.sync.Channel<Context>)
+    needs { std.sys.Process, std.os.Libc, DirectorySys, std.sys.Env, std.sys.Fs, std.sys.Clock, pty.PtySys, ui.WindowHost, StoreSys }
+    fails { Error } {
+    let d = load_settings(mut r.store, launch.remember_tabs)?
+    // Wayland derives the desktop ID once from the opening title.
+    let title = if std.os.target() is .Linux { "Phantom" } else { "Phantom Terminal" }
+    let sh = ui.Window.open(d.width, d.height, title, .Dark,
+                            .Standard { tabbed: true, min_w_pt: 560.0, min_h_pt: 340.0 })
+    if !sh.is_open() { fail Error { message: "Could not open a native window." } }
+    defer sh.close()
+    if std.os.target() is .Linux { let _ = sh.set_title("Phantom Terminal") }
+    d.appearance(mut sh)?
+    defer d.stop_watches()
+    r.start(mut d, sh, launch)?
+    let scene = ui.Scene.open<Msg>(1024, d.width, d.height)
+    defer scene.close()
+    scene.prefer(.Reduced)
+    let events = Vec.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    while !d.exiting {
+        let now = std.perf.now_ns()
+        r.pump_tabs(mut d, sh, now)
+        if d.exiting { break }
+        r.timers(mut d, now)
+        d.discover(requests, results, now)
+        present(mut d, mut sh, mut scene)
+        let wait = d.wait_ms(std.perf.now_ns())
+        let n = sh.poll_window(wait, mut events.items.slice_mut(0, 64), mut scene, ui.OutlineText {})
+        for i in 0..n {
+            if d.exiting { break }
+            r.route(mut d, mut sh, mut scene, events[i])
+        }
+    }
+    for i in 0..d.tabs.len() { r.cwd(mut d, i) }
+    if d.window_due != 0 { d.remember_size() }
+    d.persist_tabs(r.store)?
+    if d.config_due != 0 { d.persist_config(mut r.store)? }
+}
+
+// Blood's Linux host may fall back from Wayland to X11. Both the X11
+// connection and the accessibility bus must stay on local Unix transports.
+priv fn local_desktop() needs { std.sys.Env } fails { Error } {
+    let bus = std.sys.Env.var_strict("DBUS_SESSION_BUS_ADDRESS") catch {
+        std.Malformed { .. } => fail Error { message: "Invalid session bus address." }
+    }
+    if bus is .Some(address) {
+        for route in address.split(";") {
+            if !route.starts_with("unix:") {
+                fail Error { message: "Phantom requires a local Unix session bus." }
+            }
+        }
+    }
+    let display = std.sys.Env.var_strict("DISPLAY") catch {
+        std.Malformed { .. } => fail Error { message: "Invalid display address." }
+    }
+    if display is .Some(name) && !name.is_empty() && !name.starts_with(":") &&
+       !name.starts_with("unix:") && !name.starts_with("unix/:") {
+        fail Error { message: "Phantom requires a local display." }
+    }
+}
+
+priv fn run_desktop(launch: Launch)
+    needs { std.sys.Process, std.os.Libc, DirectorySys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks,
+            pty.PtySys, ui.WindowHost, StoreSys }
+    fails { Error } {
+    if std.os.target() is .Linux { local_desktop()? }
+    let store = Store.open(launch.remember_tabs)?
+    let retiring = std.sync.Channel.unbounded<pty.Pty>()
+    let requests = std.sync.Channel.new<Probe>(1)
+    let results = std.sync.Channel.unbounded<Context>()
+    let rt = Runtime { store: move store, retiring: retiring.sink() }
+    let error: Option<Error> = .None
+    scope {
+        let reaper = fork { reap(retiring) }
+        let reader = fork { discover(requests, results) }
+        desktop(mut rt, launch, requests, results) catch {
+            Error { message } => error = .Some(Error { message })
+        }
+        requests.close()
+        // The remembered-session lock covers teardown too. A second owner
+        // must not restore shells while these children are still being reaped.
+        let store = rt.retire_all()
+        reader.join_ok()
+        reaper.join_ok()
+        retiring.close_drain { move child => { let _ = child.close() } }
+        store.close()
+    }
+    requests.release()
+    results.release()
+    if move error is .Some(e) { fail e }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, DirectorySys, pty.PtySys, StoreSys, ui.WindowHost, std.tasks.PoolTasks } {
+        // Lossy decoding can turn a path into a different, existing directory.
+        let args: Vec<str> = []
+        for bytes in move std.os.args_bytes() {
+            let text = bytes.to_str() catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("phantom: arguments must be valid UTF-8")
+                    return 2
+                }
+            }
+            args.push(move text)
+        }
+        match move dispatch(args) {
+            .Exit(code) => code
+            .Gui(launch) => {
+                run_desktop(launch) catch {
+                    Error { message } => {
+                        std.sys.Stdio.eprintln("Phantom Terminal · $message")
+                        return 1
+                    }
+                }
+                0
+            }
+        }
+    }
+}

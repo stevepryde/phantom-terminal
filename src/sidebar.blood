@@ -1,0 +1,286 @@
+namespace phantom
+
+priv fn compact_path(home: str, path: str) -> str {
+    if !home.is_empty() {
+        if path == home { return "~" }
+        if path.starts_with("$home/") {
+            let label = "~"
+            label.push(path[home.len()..path.len()])
+            return label
+        }
+    }
+    path.clone()
+}
+
+priv fn context_row(mut v: ui.View<Msg>, key: str, label: str, width: f32, move msg: Msg,
+                    directory: bool = false, accent: bool = false, disclosure: bool = false) {
+    let wide = width >= 146.0
+    let size: f32 = if directory { 24.0 } else { 28.0 }
+    let style = v.style(interactive())
+    let pad: f32 = if wide { 10.0 } else { 4.0 }
+    let capacity = column_count(width - 2.0 * pad - (if disclosure || directory && wide { 20.0 } else { 0.0 }), 12.0)
+    let text = short_label(label, capacity, directory)
+    v.row(key, ui.Box { h: fixed(size), style, gap: 6.0, align: .Center }.with_pad_xy(pad, 0.0)) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        v.cursor(.Pointer)
+        if directory && wide { symbol(mut v, "folder", 10.0, color(SUBTLE)) }
+        v.text_box("label", text, .Fill, fixed(19.0), label_style(mut v, 12.0, if accent { BLUE } else { INK }))
+        if disclosure { symbol(mut v, "chevron.up.chevron.down", 9.0, color(SUBTLE)) }
+    }
+}
+
+priv fn context_msg(ctx: Context, move action: ContextAction) -> Msg {
+    .Project { generation: ctx.generation, action: move action }
+}
+
+priv fn section_title(d: Desk, id: str) -> str {
+    match id {
+        "recent-directories" => "Directories"
+        "frequent-commands" => if d.tabs[d.active].commands.top.is_empty() { "" } else { "Frequent commands" }
+        "phantom-manifest" => if d.context.project.is_some() || !d.context.project_error.is_empty() { "Tasks" } else { "" }
+        "spdeploy" => if d.context.deploy.is_some() || !d.context.deploy_error.is_empty() { "Deploy" } else { "" }
+        _ => ""
+    }
+}
+
+priv fn section_header(mut v: ui.View<Msg>, plugin: ContextPluginConfig, title: str,
+                       width: f32, first: bool, d: Desk) {
+    let closed = plugin.section_collapsed
+    let edit = plugin.id == "phantom-manifest" && (d.context.project.is_some() || d.context.rejected_manifest.is_some())
+    let style = v.style(interactive())
+    let space = width - 22.0 - (if first { 28.0 } else { 0.0 }) - (if edit { 28.0 } else { 0.0 })
+    v.row("header", ui.Box { h: fixed(28.0), align: .Center }) { mut v =>
+        v.row("toggle", ui.Box { h: .Fill, align: .Center, gap: 5.0, style, pad: ui.Insets { left: 5.0 } }) { mut v =>
+            v.on_click(.Section(plugin.id.clone()))
+            v.cursor(.Pointer)
+            v.describe_label(if closed { "Expand $title" } else { "Collapse $title" })
+            symbol(mut v, if closed { "chevron.right" } else { "chevron.down" }, 9.0, color(SUBTLE))
+            v.text_box("name", short_label(title, column_count(space, 11.0)), .Fill, fixed(17.0),
+                       label_style(mut v, 11.0, SUBTLE, ui.FACE_SEMIBOLD))
+        }
+        let tip = ""
+        if edit {
+            icon(mut v, "edit", "ellipsis", "Edit .phantom.yml", context_msg(d.context, .EditManifest), 28.0, 12.0)
+            if v.is_hovered(v.last_id()) { tip = "Edit .phantom.yml" }
+        }
+        if first {
+            icon(mut v, "hide", "sidebar.right", "Hide context sidebar", .Do(.Sidebar), 28.0, 12.0)
+            if v.is_hovered(v.last_id()) { tip = "Hide sidebar" }
+        }
+        if !tip.is_empty() {
+            let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+            v.col("hint", ui.Box { style: layer, align: .End, pad: ui.Insets { top: 30.0 } }) { mut v =>
+                ui.kit.tooltip(mut v, "tooltip", tip, .Dark)
+            }
+        }
+    }
+}
+
+// Trust surfaces never elide argv, env or paths. Break arbitrary-length
+// tokens on grapheme boundaries, including a single long argument.
+priv fn review_text(mut v: ui.View<Msg>, key: str, value: str, width: f32, ink: u32 = INK) {
+    let columns = std.num.max(4, column_count(width - 14.0, 11.0))
+    let style = label_style(mut v, 11.0, ink, ui.FACE_MONO)
+    v.col(key, ui.Box { pad: ui.Insets.xy(6.0, 3.0) }) { mut v =>
+        let index: u64 = 0
+        for line in value.lines() {
+            let start: u64 = 0
+            let end: u64 = 0
+            let used: u64 = 0
+            while end < line.len() {
+                let next = std.text.next_grapheme(line, end)
+                let step = std.text.str_width_range(line, end, next)
+                if used + step > columns && end > start {
+                    v.text_box("$index", line[start..end], .Fill, .Hug, style)
+                    index += 1
+                    start = end
+                    used = 0
+                }
+                used += step
+                end = next
+            }
+            v.text_box("$index", line[start..end], .Fill, .Hug, style)
+            index += 1
+        }
+    }
+}
+
+// Display only. Keep the original structured arguments all the way to exec.
+priv fn append_quoted(mut text: str, value: str) {
+    text.push("'")
+    text.push(value.replace("'", "'\\''"))
+    text.push("'")
+}
+
+priv fn review_command(run: ContextRun) -> str {
+    let line = ""
+    for key in run.env.keys_view() {
+        let value = run.env.get_view(key) ?? continue
+        line.push(key)
+        line.push("=")
+        append_quoted(mut line, value)
+        line.push(" ")
+    }
+    append_quoted(mut line, run.program)
+    for arg in run.args {
+        line.push(" ")
+        append_quoted(mut line, arg)
+    }
+    line
+}
+
+priv fn project_rows(d: Desk, width: f32, mut v: ui.View<Msg>) {
+    let ctx = d.context
+    if !ctx.project_error.is_empty() { review_text(mut v, "error", ctx.project_error, width, DANGER) }
+    let .Some(p) = ctx.project else { return }
+    if trusted(d.config, p) {
+        if p.tasks.len() > 1 {
+            context_row(mut v, "all", "Open all tabs", width, context_msg(ctx, .Task("")), false, true)
+        }
+        for task in p.tasks {
+            context_row(mut v, "run-${task.id}", task.title, width, context_msg(ctx, .Task(task.id.clone())))
+        }
+        context_row(mut v, "forget", "Forget trust", width, context_msg(ctx, .Forget))
+        return
+    }
+    context_row(mut v, "review", if ctx.review { "Cancel review" } else { "Review tasks" }, width, context_msg(ctx, .Review), false, true)
+    if !ctx.review { return }
+    review_text(mut v, "project", p.name, width)
+    review_text(mut v, "root", p.root, width, SUBTLE)
+    for i in 0..p.tasks.len() {
+        let task = p.tasks[i]
+        v.col_ix(i, ui.Box { pad: ui.Insets { top: 5.0, bottom: 5.0 } }) { mut v =>
+            rule(mut v, "divider")
+            review_text(mut v, "name", task.title, width, BLUE)
+            if task.cwd != p.root { review_text(mut v, "cwd", task.cwd, width, SUBTLE) }
+            if task.run is .Some(run) {
+                review_text(mut v, "command", review_command(run), width)
+            } else {
+                review_text(mut v, "prompt", "Default shell", width, SUBTLE)
+            }
+        }
+    }
+    context_row(mut v, "trust", "Trust tasks", width, context_msg(ctx, .Trust), false, true)
+}
+
+priv const PAGE_BYTES: u64 = 1536
+
+priv fn source_boundary(text: str, at: u64) -> u64 {
+    if at >= text.len() { return text.len() }
+    std.text.char_start_before(text, at + 1)
+}
+
+priv fn deploy_details(ctx: Context, graph: DeployGraph, width: f32, mut v: ui.View<Msg>) {
+    review_text(mut v, "root", graph.root, width, SUBTLE)
+    for i in 0..graph.operations.len() {
+        let entry = graph.operations[i]
+        let name = entry.name
+        let text = if entry.description is .Some(desc) { "$name · $desc" } else { name.clone() }
+        review_text(mut v, "operation-$i", text, width)
+    }
+    let page = ctx.deploy_page
+    let count: u64 = 0
+    for item in graph.sources {
+        let pages = (item.source.len() + PAGE_BYTES - 1) / PAGE_BYTES
+        if page >= count && page < count + pages {
+            let offset = (page - count) * PAGE_BYTES
+            let start = source_boundary(item.source, offset)
+            let end = source_boundary(item.source, offset + PAGE_BYTES)
+            review_text(mut v, "path", item.relative_path, width, BLUE)
+            review_text(mut v, "file", item.source[start..end], width)
+        }
+        count += pages
+    }
+    if count > 1 {
+        v.row("pages", ui.Box { h: fixed(30.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+            icon(mut v, "previous", "chevron.left", "Previous page", context_msg(ctx, .DeployPage(-1)), 24.0, 10.0, available(page > 0))
+            let number = page + 1
+            v.text("count", "$number/$count", label_style(mut v, 11.0, SUBTLE))
+            icon(mut v, "next", "chevron.right", "Next page", context_msg(ctx, .DeployPage(1)), 24.0, 10.0, available(page + 1 < count))
+        }
+    }
+    context_row(mut v, "trust", "Trust deploy", width, context_msg(ctx, .TrustDeploy), false, true)
+}
+
+priv fn deploy_rows(ctx: Context, width: f32, mut v: ui.View<Msg>) {
+    if !ctx.deploy_error.is_empty() { review_text(mut v, "error", ctx.deploy_error, width, DANGER) }
+    let .Some(graph) = ctx.deploy else { return }
+    if !ctx.deploy_approved {
+        let label = if ctx.deploy_review { "Cancel review" } else { "Review deploy" }
+        context_row(mut v, "review", label, width, context_msg(ctx, .ReviewDeploy), false, true)
+        if ctx.deploy_review { deploy_details(ctx, graph, width, mut v) }
+        return
+    }
+    let selected = if ctx.operation is .Some(i) && i < graph.operations.len() {
+        graph.operations[i].name.clone()
+    } else { "Choose operation" }
+    context_row(mut v, "menu", selected, width, context_msg(ctx, .DeployMenu), false, false, true)
+    if ctx.deploy_menu {
+        for i in 0..graph.operations.len() {
+            let op = graph.operations[i]
+            let name = op.name
+            let label = if op.description is .Some(desc) { "$name: $desc" } else { name.clone() }
+            context_row(mut v, "op-$i", label, width, context_msg(ctx, .SelectDeploy(i)))
+        }
+    } else if ctx.operation.is_some() {
+        if std.text.str_width(selected) > column_count(width - 40.0, 12.0) {
+            review_text(mut v, "full-name", selected, width)
+        }
+        context_row(mut v, "run", "Run", width, context_msg(ctx, .RunDeploy), false, true)
+    }
+}
+
+priv fn section_body(d: Desk, id: str, width: f32, mut v: ui.View<Msg>) {
+    match id {
+        "recent-directories" => {
+            for i in 0..d.directories.len() {
+                let path = d.directories[i].path
+                context_row(mut v, "dir-$i", compact_path(d.home, path), width, .Directory(path.clone()), true)
+            }
+        }
+        "frequent-commands" => {
+            let list = d.tabs[d.active].commands.top
+            let style = label_style(mut v, 11.0, SUBTLE)
+            v.col("commands", ui.Box { gap: 4.0, pad: ui.Insets.xy(9.0, 4.0) }) { mut v =>
+                v.text("manual", "Type manually", style)
+                for i in 0..std.num.min(3, list.len()) {
+                    v.text_box("$i", short_label(list[i].text, column_count(width - 18.0, 12.0)), .Fill, fixed(20.0),
+                               label_style(mut v, 12.0, SUBTLE, ui.FACE_MONO))
+                }
+            }
+        }
+        "phantom-manifest" => project_rows(d, width, mut v)
+        "spdeploy" => deploy_rows(d.context, width, mut v)
+        _ => {}
+    }
+}
+
+fn sidebar(d: Desk, mut v: ui.View<Msg>) {
+    let w = d.right()
+    let width = w - SPLIT - 12.0
+    let alpha = std.num.clamp(d.config.panel_opacity.to_f32() / 100.0, 0.32, 0.92)
+    let surface = v.style(ui.Style { bg: .Some(color(0x121218, alpha)), clip_children: true })
+    v.row("context", ui.Box { w: fixed(w), h: .Fill, style: surface }) { mut v =>
+        splitter(mut v, true, w, d.width * 0.5)
+        v.scroll("actions", ui.Box { h: .Fill, pad: ui.Insets.xy(6.0, 7.0) }) { mut v =>
+            let first = true
+            for plugin in d.config.context_actions.plugins {
+                if !plugin.enabled { continue }
+                let title = section_title(d, plugin.id)
+                if title.is_empty() { continue }
+                v.col(plugin.id, ui.Box { pad: ui.Insets { bottom: 5.0 } }) { mut v =>
+                    if !first { rule(mut v, "top") }
+                    section_header(mut v, plugin, title, width, first, d)
+                    if !plugin.section_collapsed { section_body(d, plugin.id, width, mut v) }
+                }
+                first = false
+            }
+            if first {
+                v.row("tools", ui.Box { h: fixed(26.0), justify: .End }) { mut v =>
+                    icon(mut v, "hide", "sidebar.right", "Hide context sidebar", .Do(.Sidebar), 26.0, 12.0)
+                }
+            }
+        }
+    }
+}

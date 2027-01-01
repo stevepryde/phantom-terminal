@@ -1,0 +1,107 @@
+namespace phantom
+
+test "legacy settings restore the chosen shell and migrate the old sidebar and selection" {
+    let c = parse_config("""
+        {
+          "shell_profiles": [
+            {"id":"login", "name":"Login"},
+            {"id":"work", "name":"Work", "command":"/bin/zsh", "args":["-l","one two",""], "cwd":"/tmp"}
+          ],
+          "default_shell_profile_id":"work",
+          "theme":{"selection":"#33415580"},
+          "context_actions":{"plugins":[
+            {"id":"spdeploy", "enabled":false},
+            {"id":"phantom-manifest", "section_collapsed":true}
+          ]},
+          "trusted_spdeploy_projects":[{"root":"/tmp"}]
+        }
+        """)?
+    let shell = c.shell_profiles[profile_index(c, "removed")]
+    assert shell.command == "/bin/zsh" && shell.cwd == .Some("/tmp")
+    assert shell.args == ["-l", "one two", ""]
+    assert c.shell_profiles[profile_index(c, "login")].command.is_empty()
+    assert c.theme.selection == "#ffffff24"
+    let plugins = c.context_actions.plugins
+    assert plugins.len() == 4
+    assert plugins[0].id == "recent-directories" && plugins[1].id == "frequent-commands"
+    assert plugins[2].section_collapsed && !plugins[3].enabled
+    assert c.trusted_projects.is_empty()
+}
+
+test "invalid shell and shortcut authorities fail before use" {
+    let invalid: Vec<str> = [
+        r#"{"shell_profiles":[]}"#
+        r#"{"shell_profiles":[{"id":"default"}]}"#
+        r#"{"shell_profiles":[{"id":"default","name":"A"},{"id":"default","name":"B"}]}"#
+        r#"{"default_shell_profile_id":"deleted"}"#
+        r#"{"shell_profiles":[{"id":"default","name":"A","command":"zsh\u0000sh"}]}"#
+        r#"{"shell_profiles":[{"id":"default","name":"A","args":["-l","\u0000"]}]}"#
+        r#"{"shell_profiles":[{"id":"default","name":"A","cwd":"/a\u0000b"}]}"#
+        r#"{"keybindings":[{"id":"x","keys":"Cmd+T","action":"run"}]}"#
+        r#"{"keybindings":[{"id":"x","keys":"Cmd+T","action":"tab.new"},{"id":"x","keys":"Cmd+W","action":"tab.close"}]}"#
+        r#"{"keybindings":[{"id":"x","keys":"\u2002","action":"tab.new"}]}"#
+    ]
+    for raw in invalid { assert (try parse_config(raw)).is_err() }
+    let draft = default_config()
+    draft.shell_profiles[0].args = Vec.filled(129, "")
+    assert (try encode_config(draft)).is_err()
+    draft.shell_profiles[0].args = [std.text.repeat("é", 2049)]
+    assert (try encode_config(draft)).is_err()
+}
+
+test "window, rendering and sidebar bounds hold for stored settings" {
+    let invalid: Vec<str> = [
+        r#"{"font_size":49}"#
+        r#"{"line_height":0.99}"#
+        r#"{"panel_opacity":49}"#
+        r#"{"terminal_background_opacity":61}"#
+        r#"{"terminal_background":"/tmp/private.png"}"#
+        r#"{"ui_theme":"other"}"#
+        r#"{"cursor_style":"blink"}"#
+        r#"{"tab_layout":"diagonal"}"#
+        r#"{"window_chrome":"hybrid"}"#
+        r#"{"window_size":{"width":16385,"height":720}}"#
+        r#"{"scrollback_lines":1000001}"#
+        r#"{"context_actions":{"sidebar_width":99}}"#
+        r#"{"context_actions":{"plugins":[{"id":"spdeploy","order":50}]}}"#
+        r#"{"context_actions":{"plugins":[{"id":"spdeploy","order":201},{"id":"spdeploy","order":202}]}}"#
+        r#"{"context_actions":{"plugins":[{"id":"spdeploy","command":"echo"}]}}"#
+    ]
+    for raw in invalid { assert (try parse_config(raw)).is_err() }
+}
+
+test "trusted task settings cannot diverge from their manifest or share a root" {
+    let raw = """
+        {"trusted_projects":[{
+            "root":"/project",
+            "manifest_source":"version: 1\\nname: Demo\\ntabs:\\n  - id: check\\n    title: Check\\n    run:\\n      program: cargo\\n      args: [check]\\n",
+            "name":"Demo",
+            "tasks":[{
+                "id":"check","title":"Check","cwd":"/project","source_cwd":".",
+                "run":{"program":"cargo","args":["check"],"env":{}}
+            }]
+        }]}
+        """
+    let c = parse_config(raw)?
+    assert (try parse_config(raw.replace(r#""args":["check"]"#, r#""args":["run"]"#))).is_err()
+    let duplicate = c.trusted_projects[0].clone()
+    c.trusted_projects.push(move duplicate)
+    assert (try encode_config(c)).is_err()
+}
+
+test "escaped profile arguments can exceed the settings budget even with every field within bounds" {
+    let c = default_config()
+    c.shell_profiles.clear()
+    c.default_shell_profile_id = "profile-0"
+    for i in 0..21 {
+        c.shell_profiles.push(ShellProfile {
+            id: "profile-$i", name: "", args: Vec.filled(128, std.text.repeat("\x01", 4096)),
+        })
+    }
+    // Each profile contributes 3 MiB of escapes, crossing the limit at 22.
+    validate_config(c)?
+    c.shell_profiles.push(ShellProfile {
+        id: "one-more", name: "", args: Vec.filled(128, std.text.repeat("\x01", 4096)),
+    })
+    assert (try encode_config(c)).is_err()
+}

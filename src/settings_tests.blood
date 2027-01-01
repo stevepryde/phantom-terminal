@@ -1,0 +1,134 @@
+namespace phantom
+
+test "invalid shortcuts cannot replace active bindings or be discarded by Escape" {
+    let c = default_config()
+    let s = Settings.open(c)
+    let before = Shortcuts.new(c.keybindings)
+    let t: ui.KeyIn = .Char { ch: 't' }
+    let cmd = ui.Mods { cmd: true }
+    assert before.lookup(t, cmd) == .Some(.Configured(.NewTab))
+    let _ = s.edit(mut c, .Shortcut { index: 0, keys: "t" })
+    let _ = s.edit(mut c, .Page(.Session))
+    let _ = s.edit(mut c, .Restore)
+    assert s.edit(mut c, .Close) == .Unchanged
+    assert Shortcuts.new(c.keybindings).lookup(t, cmd) == .Some(.Configured(.NewTab))
+    assert c.restore_on_launch
+    assert s.edit(mut c, .Discard) == .Dismiss
+    assert c.restore_on_launch
+}
+
+test "repairing a draft preserves the latest window and directory visits" {
+    let c = default_config()
+    let s = Settings.open(c)
+    let _ = s.edit(mut c, .Scrollback(""))
+    let _ = s.edit(mut c, .Page(.Appearance))
+    let _ = s.edit(mut c, .FontSize(20))
+    assert c.font_size != 20
+    c.window_size = .Some(WindowSize { width: 984, height: 712 })
+    record_directory_visit(mut c.context_actions, "/tmp/notes", 10)?
+    let _ = s.edit(mut c, .Scrollback("1000"))
+    assert c.font_size == 20 && c.scrollback_lines == 1000
+    assert c.window_size is .Some(size) && size.width == 984 && size.height == 712
+    assert c.context_actions.directory_history.len() == 1
+    assert c.context_actions.directory_history[0].path == "/tmp/notes"
+    assert s.edit(mut c, .Close) == .Dismiss
+}
+
+test "deleting a default profile needs confirmation and leaves a usable fallback" {
+    let c = default_config()
+    let s = Settings.open(c)
+    let original = c.default_shell_profile_id.clone()
+    let _ = s.edit(mut c, .AddProfile)
+    let _ = s.edit(mut c, .Profile(.Program("/bin/sh")))
+    let _ = s.edit(mut c, .Profile(.AddArg))
+    let _ = s.edit(mut c, .Profile(.Arg { index: 0, value: "two words" }))
+    let _ = s.edit(mut c, .DefaultProfile(1))
+    let active = profile_index(c, c.default_shell_profile_id)
+    assert c.shell_profiles[active].command == "/bin/sh"
+    assert c.shell_profiles[active].args == ["two words"]
+    let _ = s.edit(mut c, .DeleteProfile)
+    assert c.shell_profiles.len() == 2
+    let _ = s.edit(mut c, .Confirm(.DeleteProfile))
+    let _ = s.edit(mut c, .DeleteProfile)
+    assert c.shell_profiles.len() == 1 && c.default_shell_profile_id == original
+    let _ = s.edit(mut c, .EditProfile(0))
+    let _ = s.edit(mut c, .Confirm(.DeleteProfile))
+    let _ = s.edit(mut c, .DeleteProfile)
+    assert c.shell_profiles.len() == 1
+}
+
+priv struct SettingsFixture {
+    config: AppConfig
+    settings: Settings
+    closed: bool = false
+}
+
+priv fn settings_draw_test(a: SettingsFixture, mut v: ui.View<SettingMsg>) {
+    v.stack("app", ui.Box.fill()) { mut v =>
+        v.button_box("terminal", "Underlay", .Fill, .Fill, ui.StyleId.none(), .Restore)
+        draw_settings(a.settings, a.config, mut v)
+    }
+}
+
+priv fn settings_update_test(mut a: SettingsFixture, move msg: SettingMsg, move cmds: ui.Cmds<SettingMsg>) -> ui.Cmds<SettingMsg> {
+    if a.settings.edit(mut a.config, move msg) is .Dismiss { a.closed = true }
+    cmds
+}
+
+test "a settings slider responds to keyboard input and the scrim blocks underlying clicks" {
+    let config = default_config()
+    let a = SettingsFixture { settings: Settings.open(config), config }
+    let scene = ui.Scene.open<SettingMsg>(512, 960.0, 720.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(a, mut shell, ui.OutlineText {}, settings_draw_test)
+    let base = ui.key("app").child("settings").child("center").child("dialog")
+    let size = base.child("content").child("Appearance").child("Font size").child("range").child("position").child("action")
+    let old = a.config.font_size
+    scene.input_with(mut a, .Focus { id: size }, settings_draw_test, settings_update_test)
+    scene.input_with(mut a, .Key { key: .Right, mods: ui.Mods {} }, settings_draw_test, settings_update_test)
+    assert a.config.font_size == old + 1
+    let _ = scene.step_with(a, mut shell, ui.OutlineText {}, settings_draw_test)
+    scene.input_with(mut a, .Down { x: 8.0, y: 10.0 }, settings_draw_test, settings_update_test)
+    scene.input_with(mut a, .Up { x: 8.0, y: 10.0 }, settings_draw_test, settings_update_test)
+    assert a.closed && a.config.restore_on_launch
+}
+
+test "resizing settings across redraws keeps the divider under the pointer" {
+    let config = default_config()
+    let app = SettingsFixture { settings: Settings.open(config), config }
+    let w = ui.Scene.open<SettingMsg>(800, 960.0, 720.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 6.8 }
+    let _ = w.step_with(app, mut sh, text, settings_draw_test)
+    let root = ui.key("app").child("settings").child("center").child("dialog")
+    let id = root.child("splitter")
+    let .Some(divider) = w.rect_of(id) else { assert false; return }
+    let start = divider.x + 3.0
+    let y = divider.y + 30.0
+    w.input_with(mut app, .Down { x: start, y }, settings_draw_test, settings_update_test)
+    for dx in 1..=4 {
+        let x = start + dx.to_f32() * 10.0
+        w.input_with(mut app, .Move { x, y }, settings_draw_test, settings_update_test)
+        let _ = w.step_with(app, mut sh, text, settings_draw_test)
+        let .Some(real) = w.rect_of(id) else { assert false; return }
+        assert (real.x + 3.0 - x).abs() < 1.0
+    }
+    w.input_with(mut app, .Up { x: start + 40.0, y }, settings_draw_test, settings_update_test)
+    let _ = w.step_with(app, mut sh, text, settings_draw_test)
+    let .Some(real) = w.rect_of(id) else { assert false; return }
+    assert (real.x - divider.x - 40.0).abs() < 1.0
+}
+
+test "a new binding cannot mask another action or occupy a built-in shortcut" {
+    let c = default_config()
+    let s = Settings.open(c)
+    let extra = c.keybindings.len()
+    let _ = s.edit(mut c, .AddBinding("tab.rename"))
+    for keys in ["CmdOrCtrl+F", "CmdOrCtrl+1", "Command+W"] {
+        let _ = s.edit(mut c, .Shortcut { index: extra, keys: keys.clone() })
+        assert c.keybindings.len() == extra
+    }
+    let _ = s.edit(mut c, .Shortcut { index: extra, keys: "CmdOrCtrl+Alt+N" })
+    let dispatch = Shortcuts.new(c.keybindings)
+    assert dispatch.lookup(.Char { ch: 'n' }, ui.Mods { cmd: true, opt: true }) == .Some(.Configured(.RenameTab))
+}

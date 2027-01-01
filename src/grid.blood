@@ -1,0 +1,365 @@
+namespace phantom
+
+pub const INSET: f32 = 8.0
+
+@derive(Copy)
+pub struct Metrics {
+    pub cell: f32 = 8.5
+    pub line: f32 = 17.0
+    pub size: f32 = 14.0
+    pub face: u8 = ui.FACE_MONO
+    pub bold: u8 = ui.FACE_MONO
+    pub italic: u8 = ui.FACE_MONO
+    pub bold_italic: u8 = ui.FACE_MONO
+    pub cjk: Option<u8> = .None
+}
+
+// A named italic face is a distinct font in the native host. Accept it
+// only when the advances agree with the regular face used for hit testing.
+priv fn slanted_face(mut sh: ui.Window, family: str, m: Metrics, bold: bool) -> u8 needs { ui.WindowHost } {
+    let slot = ui.FACE_USER + if bold { 3 } else { 2 }
+    let weight = if bold { ui.FACE_BOLD } else { ui.FACE_REGULAR }
+    let prefix = if bold { "Bold" } else { "" }
+    let stem = if family == "monospace" { "DejaVuSansMono" } else { family.replace(" ", "") }
+    for suffix in ["Italic", "Oblique"] {
+        if !sh.font(slot, "$stem-$prefix$suffix", weight) { continue }
+        let narrow = sh.measure_text("iiiiiiii", m.size, slot, "")
+        let wide = sh.measure_text("WWWWWWWW", m.size, slot, "")
+        if (narrow - m.cell * 8.0).abs() < 0.25 && (wide - narrow).abs() < 0.25 {
+            let _ = sh.font_features(slot, "-liga,-calt")
+            return slot
+        }
+    }
+    if bold { m.bold } else { m.face }
+}
+
+pub fn Metrics.measure(mut sh: ui.Window, c: AppConfig) -> Metrics needs { ui.WindowHost } {
+    let m = Metrics { size: c.font_size.to_f32() }
+    let family = if c.font_family == "monospace" && std.os.target() is .MacOs {
+        "Menlo"
+    } else {
+        c.font_family.clone()
+    }
+    // The native font API also accepts paths. A profile can only name a family.
+    if !family.contains("/") && !family.contains("\\") && sh.font(ui.FACE_USER, family, ui.FACE_REGULAR) {
+        let thin = sh.measure_text("iiiiiiii", m.size, ui.FACE_USER, "")
+        let wide = sh.measure_text("WWWWWWWW", m.size, ui.FACE_USER, "")
+        if thin > 0.0 && (wide - thin).abs() < 0.25 {
+            m.face = ui.FACE_USER
+            m.bold = if sh.font(ui.FACE_USER + 1, family, ui.FACE_BOLD) { ui.FACE_USER + 1 } else { m.face }
+            let _ = sh.font_features(m.face, "-liga,-calt")
+            let _ = sh.font_features(m.bold, "-liga,-calt")
+        }
+    }
+    let width = sh.measure_text("0000000000000000", m.size, m.face, "") / 16.0
+    m.cell = if width >= 2.0 && width <= m.size * 2.0 { width } else { m.size * 0.6 }
+    if m.face == ui.FACE_USER {
+        m.italic = slanted_face(mut sh, family, m, false)
+        m.bold_italic = slanted_face(mut sh, family, m, true)
+    }
+    // The Linux text host has one general fallback (usually DejaVu Sans)
+    // and one emoji face. It does not search the system for missing CJK.
+    if std.os.target() is .Linux && family == "monospace" {
+        let slot = ui.FACE_USER + 4
+        for name in ["Noto Sans Mono CJK SC", "Noto Sans Mono CJK JP", "Noto Sans CJK SC", "WenQuanYi Zen Hei Mono"] {
+            if sh.font(slot, name, ui.FACE_REGULAR) {
+                m.cjk = .Some(slot)
+                break
+            }
+        }
+    }
+    m.line = (m.size * c.line_height.to_f32()).ceil()
+    m
+}
+
+pub fn Metrics.grid(m: Metrics, width: f32, height: f32) -> vt.GridSize {
+    let rows = std.num.max(1.0, (height - INSET * 2.0) / m.line)
+    let cols = std.num.max(2.0, (width - INSET * 2.0) / m.cell)
+    vt.GridSize.new(std.num.min(1024, rows.to_u64()), std.num.min(2048, cols.to_u64()))
+}
+
+priv fn terminal_rgb(hex: str) -> vt.Rgb {
+    let rgb: [u8; 3] = [0, 0, 0]
+    let _ = std.enc.hex_decode(hex[1..], mut rgb) ?? 0
+    vt.Rgb { r: rgb[0], g: rgb[1], b: rgb[2] }
+}
+
+pub fn apply_palette(mut term: vt.Terminal, c: Theme) {
+    let hex = theme_hexes(c)
+    term.palette.base_bg = terminal_rgb(c.background)
+    term.palette.base_fg = terminal_rgb(c.foreground)
+    term.palette.base_cursor = terminal_rgb(c.cursor)
+    for i in 0..16 { term.palette.base_ansi[i] = terminal_rgb(hex[4 + i]) }
+}
+
+pub fn make_terminal(size: vt.GridSize, c: AppConfig) -> vt.Terminal {
+    let term = vt.Terminal.with_config(vt.Config { size, scrollback: .Lines(c.scrollback_lines) })
+    apply_palette(mut term, c.theme)
+    term
+}
+
+priv fn to_ink(rgb: vt.Rgb) -> ui.Color { ui.Color.srgb(rgb.r, rgb.g, rgb.b, 1.0) }
+
+priv fn resolve_ink(palette: vt.Palette, color: vt.Color, fallback: ui.Color) -> ui.Color {
+    match color {
+        .Indexed(idx) => to_ink(palette.get(.Palette(idx)))
+        .Rgb { r, g, b } => ui.Color.srgb(r, g, b, 1.0)
+        .Default => fallback
+    }
+}
+
+priv struct RowPaint {
+    metrics: Metrics
+    fg: ui.Color
+    bg: ui.Color
+    selection: ui.Color
+    reverse: bool
+    row: u64
+    start: u64 = 0
+    end: u64 = 0
+    cursor: u64 = std.u64.MAX
+    cursor_color: ui.Color
+    cursor_shape: vt.CursorShape = .Block
+}
+
+priv fn RowPaint.select(mut paint: RowPaint, selection: Option<vt.Selection>, cols: u64) {
+    let .Some(sel) = selection else { return }
+    if paint.row < sel.anchor.abs_row || paint.row > sel.focus.abs_row { return }
+    paint.start = if paint.row == sel.anchor.abs_row || sel.kind is .Block { sel.anchor.col } else { 0 }
+    paint.end = if paint.row == sel.focus.abs_row || sel.kind is .Block { sel.focus.col + 1 } else { cols }
+}
+
+@derive(Copy, Eq)
+priv struct Emphasis {
+    selected: bool
+    cursor: bool
+    hit: FindHighlight
+}
+
+priv fn RowPaint.emphasis(p: RowPaint, col: u64, find: Find) -> Emphasis {
+    Emphasis {
+        selected: col >= p.start && col < p.end
+        cursor: col == p.cursor
+        hit: find.highlight(p.row, col)
+    }
+}
+
+priv fn grid_piece<M>(mut v: ui.View<M>, p: RowPaint, palette: vt.Palette, style: vt.Style,
+                      col: u64, cells: u64, text: str, mark: Emphasis) {
+    let m = p.metrics
+    let width = ui.Sizing.fixed(cells.to_f32() * m.cell)
+    let height = ui.Sizing.fixed(m.line)
+    let bold = style.has_attr(vt.ATTR_BOLD)
+    let face = if style.has_attr(vt.ATTR_ITALIC) {
+        if bold { m.bold_italic } else { m.italic }
+    } else if bold { m.bold } else { m.face }
+    if m.cjk is .Some(wide) && cells == 2 && text.len() >= 3 {
+        let cp = std.text.scalar_at(text, 0)
+        if (cp >= 0x2e80 && cp <= 0xa4cf) || (cp >= 0xac00 && cp <= 0xd7af) ||
+           (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0xfe30 && cp <= 0xffef) ||
+           (cp >= 0x20000 && cp < 0x32400) { face = wide }
+    }
+    let ink = resolve_ink(palette, style.fg(), p.fg)
+    let paper = resolve_ink(palette, style.bg(), p.bg)
+    let reverse = style.has_attr(vt.ATTR_REVERSE) != p.reverse
+    let fg = if reverse { paper } else { ink }
+    let bg = if reverse { ink } else if !p.reverse && style.bg() is .Default { ui.Color.clear() } else { paper }
+    if style.has_attr(vt.ATTR_DIM) { fg = fg.scale_alpha(0.62) }
+    if mark.selected {
+        bg = if bg.a == 0.0 { p.selection } else { ui.Color.over_srgb(bg, p.selection, p.selection.a) }
+    }
+    if mark.hit != .None {
+        bg = if mark.hit is .Active { ui.Color.from_rgb(0xffca71, 0.95) } else { ui.Color.from_rgb(0xffb34c, 0.28) }
+        if mark.hit is .Active { fg = ui.Color.from_rgb(0x17100b, 1.0) }
+    }
+    if mark.cursor && p.cursor_shape is .Block {
+        fg = p.bg
+        bg = p.cursor_color
+    }
+    // A transparent text node still exposes its contents to accessibility.
+    let hidden = style.has_attr(vt.ATTR_HIDDEN)
+    let font = ui.Font.sized(m.size, face)
+    let txt = v.style(ui.Style { color: .Some(fg), font, skip_text_measure: true })
+    let underline = !hidden && (!(style.underline is .None) || mark.hit is .Active)
+    let strike = !hidden && style.has_attr(vt.ATTR_STRIKE)
+    let overline = !hidden && style.has_attr(vt.ATTR_OVERLINE)
+    let bar = mark.cursor && p.cursor_shape is .Bar
+    let low = mark.cursor && p.cursor_shape is .Underline
+    if bg.a == 0.0 && !underline && !bar && !low && !strike && !overline {
+        if hidden || text.is_empty() { v.spacer("$col", width, height) }
+        else { v.text_box("$col", text, width, height, txt) }
+        return
+    }
+    let back = v.style(ui.Style { bg: .Some(bg) })
+    v.stack("$col", ui.Box { w: width, h: height, style: back }) { mut v =>
+        if !hidden && !text.is_empty() { v.text_box("text", text, width, height, txt) }
+        if bar {
+            let sid = v.style(ui.Style { bg: .Some(p.cursor_color) })
+            v.rect("bar", ui.Box { w: ui.Sizing.fixed(1.6), h: height, style: sid })
+        }
+        if underline || low || strike || overline {
+            let w = cells.to_f32() * m.cell
+            let line = ui.canvas.StrokeStyle { width: 1.0, ink: fg }
+            let ink = resolve_ink(palette, style.underline_color(), fg)
+            v.canvas_static("decoration", ui.Size.new(w, m.line)) { mut canvas =>
+                if strike { across(mut canvas, w, (m.line * 0.5).floor() + 0.5, line) }
+                if overline { across(mut canvas, w, 0.5, line) }
+                if underline { draw_underline(mut canvas, w, m.line - 1.5, style.underline, ink) }
+                if low { across(mut canvas, w, m.line - 1.0, ui.canvas.StrokeStyle { width: 2.0, ink: p.cursor_color }) }
+            }
+        }
+    }
+}
+
+priv fn across(mut c: ui.canvas.Ctx, w: f32, y: f32, line: ui.canvas.StrokeStyle) {
+    c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), line)
+}
+
+priv fn draw_underline(mut c: ui.canvas.Ctx, w: f32, y: f32, kind: vt.Underline, ink: ui.Color) {
+    let line = ui.canvas.StrokeStyle { width: 1.0, ink }
+    match kind {
+        .None | .Single => across(mut c, w, y, line)
+        .Double => {
+            across(mut c, w, y - 2.0, line)
+            across(mut c, w, y, line)
+        }
+        .Dotted | .Dashed => {
+            let length: f32 = if kind is .Dotted { 1.0 } else { 4.0 }
+            let x: f32 = 0.0
+            while x < w {
+                c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(std.num.min(x + length, w), y), line)
+                x += length + 2.0
+            }
+        }
+        .Curly => {
+            let x: f32 = 0.0
+            let rise: f32 = -1.0
+            while x < w {
+                let end = std.num.min(x + 2.0, w)
+                c.line(ui.canvas.Pt.new(x, y - 0.5 + rise), ui.canvas.Pt.new(end, y - 0.5 - rise), line)
+                x = end
+                rise = -rise
+            }
+        }
+    }
+}
+
+// Common ASCII runs stay a single shaped text box. Pin grapheme clusters to
+// their cell positions so a fallback font cannot shift later columns.
+priv fn grid_run<M>(mut v: ui.View<M>, p: RowPaint, palette: vt.Palette, run: vt.CellRun, find: Find) {
+    let col = run.start_col
+    let at: u64 = 0
+    while col < run.end_col && at < run.text.len() {
+        let mark = p.emphasis(col, find)
+        let next = col + 1
+        let stop = at + 1
+        if run.pinned {
+            stop = std.text.next_grapheme(run.text, at)
+            let width = std.num.max(1, std.text.str_width_range(run.text, at, stop))
+            next = std.num.min(run.end_col, col + width)
+        } else {
+            let limit = std.num.min(run.end_col, col + run.text.len() - at)
+            if find.count() == 0 {
+                next = limit
+                if p.start > col { next = std.num.min(p.start, next) }
+                if p.end > col { next = std.num.min(p.end, next) }
+                if p.cursor > col { next = std.num.min(p.cursor, next) }
+                if p.cursor == col { next = col + 1 }
+            } else {
+                while next < limit && p.emphasis(next, find) == mark { next += 1 }
+            }
+            stop = at + next - col
+        }
+        grid_piece(mut v, p, palette, run.style, col, next - col, run.text[at..stop], mark)
+        col = next
+        at = stop
+    }
+}
+
+priv fn grid_blank<M>(mut v: ui.View<M>, p: RowPaint, palette: vt.Palette, start: u64, end: u64, find: Find) {
+    let col = start
+    while col < end {
+        let mark = p.emphasis(col, find)
+        let next = end
+        if p.start > col { next = std.num.min(next, p.start) }
+        if p.end > col { next = std.num.min(next, p.end) }
+        if p.cursor > col { next = std.num.min(next, p.cursor) }
+        if p.cursor == col { next = col + 1 }
+        if find.count() > 0 {
+            let step = col + 1
+            while step < next && p.emphasis(step, find) == mark { step += 1 }
+            next = step
+        }
+        grid_piece(mut v, p, palette, vt.Style.default(), col, next - col, "", mark)
+        col = next
+    }
+}
+
+// Some prompts begin with a cosmetic newline. Offset just the initial view,
+// never VT state, full-screen applications, or a scrollback viewport.
+fn first_visible_row(t: vt.Terminal, frame: vt.Snapshot) -> u64 {
+    if frame.screen is .Primary && frame.scroll.scrollback_len == 0 &&
+       t.modes.mouse_tracking is .None && frame.cursor is .Visible { row, .. } && row > 0 &&
+       frame.rows.len() > 1 && frame.rows[0].runs.is_empty() && !frame.rows[1].runs.is_empty() { return 1 }
+    0
+}
+
+// A hidden cursor or a scrolled-back view must not disable the OS text
+// input client. Anchor composition to the nearest visible live cell.
+fn ime_cell(t: vt.Terminal, frame: vt.Snapshot) -> (u64, u64) {
+    let cursor = t.cursor()
+    let row = std.num.min(t.rows() - 1, cursor.row + t.viewport_offset())
+    (row.saturating_sub(first_visible_row(t, frame)), std.num.min(t.cols() - 1, cursor.col))
+}
+
+pub fn draw_grid<M>(mut v: ui.View<M>, t: vt.Terminal, frame: vt.Snapshot, find: Find,
+                    c: AppConfig, m: Metrics, cursor_on: bool, preedit: str) {
+    let selection = terminal_selection(t)
+    let palette = t.palette
+    let bg = to_ink(palette.get(.Background))
+    let fg = to_ink(palette.get(.Foreground))
+    let cursor = to_ink(palette.get(.Cursor))
+    let tint = theme_color(c.theme.selection)
+    let top = frame.scroll.scrollback_len - frame.scroll.viewport_offset
+    let first = first_visible_row(t, frame)
+    // Include untouched space at the end of short rows. Only the normal
+    // transparent default should show the artwork behind the grid.
+    let paper: Option<ui.Color> = if t.modes.reverse_video { .Some(fg) } else if palette.bg_override.is_some() { .Some(bg) } else { .None }
+    let clip = v.style(ui.Style { clip_children: true, bg: paper })
+    v.col("rows", ui.Box { h: .Fill, style: clip, pad: ui.Insets.all(INSET) }) { mut v =>
+        for row in first..frame.rows.len() {
+            let p = RowPaint {
+                metrics: m, row: top + row, fg, bg, selection: tint, cursor_color: cursor,
+                reverse: t.modes.reverse_video
+            }
+            p.select(selection, frame.size.cols)
+            if frame.cursor is .Visible { row: y, col: x, shape, .. } && row == y && cursor_on {
+                p.cursor = x
+                p.cursor_shape = if shape != .Block { shape } else {
+                    match c.cursor_style { "bar" => .Bar, "underline" => .Underline, _ => .Block }
+                }
+            }
+            v.row_ix(row, ui.Box { h: ui.Sizing.fixed(m.line) }) { mut v =>
+                let end: u64 = 0
+                for run in frame.rows[row].runs {
+                    if run.start_col > end { grid_blank(mut v, p, palette, end, run.start_col, find) }
+                    grid_run(mut v, p, palette, run, find)
+                    end = run.end_col
+                }
+                let target = if p.cursor < frame.size.cols { std.num.max(p.end, p.cursor + 1) } else { p.end }
+                if target > end { grid_blank(mut v, p, palette, end, target, find) }
+            }
+        }
+    }
+    if !preedit.is_empty() {
+        let (row, col) = ime_cell(t, frame)
+        let pad = ui.Insets { left: INSET + m.cell * col.to_f32(), top: INSET + m.line * row.to_f32() }
+        let sid = v.style(ui.Style { bg: .Some(bg), border_w: 1.0, border: .Some(cursor) })
+        let txt = v.style(ui.Style { color: .Some(fg), font: ui.Font.sized(m.size, m.face) })
+        v.col("ime", ui.Box { h: .Fill, pad }) { mut v =>
+            v.row("marked", ui.Box { w: .Hug, h: ui.Sizing.fixed(m.line), style: sid }) { mut v =>
+                v.text("preview", preedit, txt)
+            }
+        }
+    }
+}

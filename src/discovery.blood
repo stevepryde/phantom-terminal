@@ -1,0 +1,198 @@
+namespace phantom
+
+struct Probe {
+    generation: u64
+    id: u64
+    directory: str
+    manifest: bool
+    deploy: bool
+}
+
+// An invalid but safely read file can still be opened to fix it. No invalid
+// proposal reaches the trust or task controls.
+fn Context.inspect_manifest(mut ctx: Context) needs { std.os.Libc, std.sys.Fs } fails { Error } {
+    let .Some(source) = manifest_source(ctx.directory)? else { return }
+    let project = project_from_source(ctx.directory, source) catch {
+        Error { message } => {
+            ctx.rejected_manifest = .Some(move source)
+            fail Error { message }
+        }
+    }
+    ctx.project = .Some(move project)
+}
+
+// The worker is deliberately missing all execution and database capabilities.
+// Refreshes carry a tab identity and generation, never a captured UI callback.
+fn discover(requests: std.sync.Channel<Probe>, results: std.sync.Channel<Context>)
+    needs { std.os.Libc, std.sys.Fs } {
+    loop {
+        let request = requests.recv() ?? break
+        let result = Context {
+            generation: request.generation, id: request.id, directory: request.directory.clone()
+        }
+        if request.manifest {
+            result.inspect_manifest() catch { Error { message } => result.project_error = message }
+        }
+        if request.deploy {
+            result.deploy = load_deploy(request.directory) catch {
+                Error { message } => {
+                    result.deploy_error = message
+                    .None
+                }
+            }
+            if result.deploy is .Some(graph) && graph.operations.is_empty() { result.deploy = .None }
+        }
+        if move results.try_send(move result) is .Err(.Closed { .. }) { break }
+    }
+}
+
+fn Desk.discover(mut d: Desk, requests: std.sync.Channel<Probe>, results: std.sync.Channel<Context>, now: u64) {
+    while move results.try_recv() is .Ok(next) {
+        if next.generation != d.context.generation || next.id != d.tabs[d.active].id ||
+           next.directory != d.tabs[d.active].record.cwd { continue }
+        if next.project != d.context.project || next.deploy != d.context.deploy ||
+           next.rejected_manifest != d.context.rejected_manifest ||
+           next.project_error != d.context.project_error || next.deploy_error != d.context.deploy_error {
+            next.generation += 1
+            d.context = move next
+            d.changed = true
+        } else {
+            d.context.pending = false
+        }
+        d.context.due = now + 2_000_000_000
+    }
+    if d.context.pending || now < d.context.due || d.right() == 0.0 || !d.tabs[d.active].problem.is_empty() { return }
+    let manifest = d.plugin("phantom-manifest")
+    let deploy = d.plugin("spdeploy")
+    if !manifest && !deploy { return }
+    let query = Probe {
+        id: d.tabs[d.active].id, generation: d.context.generation,
+        directory: d.tabs[d.active].record.cwd.clone(), manifest, deploy
+    }
+    d.context.pending = requests.try_send(move query) is .Ok
+}
+
+fn trusted(c: AppConfig, p: TrustedProject) -> bool {
+    c.trusted_projects.any { stored => same_project(stored, p) }
+}
+
+// A response already in flight has the old generation and will be discarded.
+// Release its slot so subsequent source changes still reach the sidebar.
+priv fn Context.refresh(mut ctx: Context) {
+    ctx.generation += 1
+    ctx.pending = false
+    ctx.due = 0
+}
+
+priv fn update_trust(mut d: Desk, mut store: Store, p: TrustedProject, grant: bool)
+    needs { std.os.Libc, std.sys.Fs, StoreSys } fails { Error } {
+    let next = d.config.clone()
+    next.trusted_projects.retain { project => project.root != p.root }
+    if grant {
+        verify_project(p)?
+        next.trusted_projects.push(p.clone())
+    }
+    d.stored = .Some(save_preferences(mut store, d.stored, mut next)?)
+    d.config = move next
+    d.directories = selected_directories(d.config.context_actions)
+    d.config_due = 0
+    d.context.review = false
+    d.context.refresh()
+}
+
+priv fn Runtime.check_directory(r: Runtime, d: Desk, generation: u64)
+    needs { std.os.Libc, DirectorySys } fails { Error } {
+    let .Some(child) = r.children[d.active] else { fail Error { message: "Start a shell first." } }
+    if generation != d.context.generation || d.context.id != d.tabs[d.active].id ||
+       d.context.directory != d.tabs[d.active].record.cwd ||
+       child_directory(child.process_id().raw()) != .Some(d.context.directory.clone()) {
+        fail Error { message: "The working directory or project changed. Refresh the sidebar." }
+    }
+}
+
+// A concurrent ephemeral window can revoke a project's trust. Consult the
+// persisted record again before handing any reviewed task to the PTY layer.
+priv fn Runtime.current_settings(mut r: Runtime, mut d: Desk) needs { StoreSys } fails { Error } {
+    let fresh = r.store.load_config()?
+    if fresh == d.stored { return }
+    reconcile_visits(d.stored, fresh, mut d.config)?
+    d.stored = move fresh
+    d.directories = selected_directories(d.config.context_actions)
+}
+
+fn Runtime.project(mut r: Runtime, mut d: Desk, sh: ui.Window, generation: u64, move action: ContextAction)
+    needs { std.sys.Process, std.os.Libc, DirectorySys, std.sys.Env, std.sys.Fs, std.sys.Clock, pty.PtySys, ui.WindowHost, StoreSys }
+    fails { Error } {
+    r.check_directory(d, generation)?
+    match move action {
+        .Review => d.context.review = !d.context.review
+        .Trust => {
+            if !d.context.review { return }
+            let .Some(p) = d.context.project else { return }
+            let project = p.clone()
+            update_trust(mut d, mut r.store, project, true)?
+        }
+        .EditManifest => r.edit_manifest(d.context)?
+        .Forget => {
+            let .Some(p) = d.context.project else { return }
+            let project = p.clone()
+            update_trust(mut d, mut r.store, project, false)?
+        }
+        .Task(id) => {
+            let .Some(p) = d.context.project else { return }
+            if !trusted(d.config, p) { fail Error { message: "Review these tasks before opening them." } }
+            let project = p.clone()
+            let count = if id.is_empty() { project.tasks.len() } else { 1 }
+            if count + d.tabs.len() > MAX_TABS { fail Error { message: "Close some tabs first." } }
+            let start = d.tabs.len()
+            let active = d.active
+            let pending = d.tabs_due
+            // Keep a partially launched group out of the remembered session.
+            // Already started tasks may have had side effects of their own.
+            errdefer {
+                while d.tabs.len() > start { r.close_tab(mut d, d.tabs.len() - 1) }
+                d.activate(active)
+                d.tabs_due = pending
+            }
+            for task in project.tasks {
+                if !id.is_empty() && task.id != id { continue }
+                r.current_settings(mut d)?
+                r.open_tab(mut d, sh, .Task { project: project.clone(), id: task.id.clone() })?
+            }
+        }
+        .ReviewDeploy => {
+            d.context.deploy_review = !d.context.deploy_review
+            d.context.deploy_page = 0
+        }
+        .DeployPage(delta) => {
+            if d.context.deploy_review {
+                d.context.deploy_page = std.num.max(0, d.context.deploy_page.to_i64() + delta).to_u64()
+            }
+        }
+        .TrustDeploy => {
+            if !d.context.deploy_review { return }
+            let .Some(graph) = d.context.deploy else { return }
+            verify_deploy(graph)?
+            d.context.deploy_approved = true
+            d.context.deploy_review = false
+            d.context.refresh()
+        }
+        .DeployMenu => if d.context.deploy_approved { d.context.deploy_menu = !d.context.deploy_menu }
+        .SelectDeploy(index) => {
+            if !d.context.deploy_approved || !d.context.deploy_menu { return }
+            let .Some(graph) = d.context.deploy else { return }
+            if index >= graph.operations.len() { return }
+            d.context.operation = .Some(index)
+            d.context.deploy_menu = false
+        }
+        .RunDeploy => {
+            if !d.context.deploy_approved || d.context.deploy_menu { return }
+            let .Some(index) = d.context.operation else { return }
+            let .Some(graph) = d.context.deploy else { return }
+            if index >= graph.operations.len() { return }
+            let request = NewTabRequest.Deploy { graph: graph.clone(), name: graph.operations[index].name.clone() }
+            r.current_settings(mut d)?
+            r.open_tab(mut d, sh, request)?
+        }
+    }
+}

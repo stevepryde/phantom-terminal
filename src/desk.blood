@@ -1,0 +1,318 @@
+namespace phantom
+
+priv const BAR: f32 = 40.0
+priv const SPLIT: f32 = 5.0
+priv const READABLE: u32 = 4097
+
+@derive(Copy)
+priv enum Gesture {
+    None
+    Selecting { anchor: vt.AbsPoint, kind: vt.SelectionKind }
+    Scrolling { offset: f32 }
+    Reporting(vt.MouseButton)
+}
+
+priv struct Tab {
+    id: u64
+    record: TabRecord
+    term: vt.Terminal
+    frame: vt.Snapshot = vt.Snapshot.empty()
+    dirty: bool = true
+    out: Outbox = Outbox {}
+    wake: Option<ui.FdWake>
+    fd: i32
+    problem: str = ""
+    readable: bool = true
+    sync_until: u64 = 0
+    next_output_frame: u64 = 0
+    return_to_shell: bool
+    attention: bool = false
+    find: Find
+    find_due: u64 = 0
+    gesture: Gesture = .None
+    wheel: f32 = 0.0
+    commands: Commands = Commands {}
+}
+
+fn Tab.name(t: Tab) -> str {
+    if !t.record.title.is_empty() { return t.record.title.clone() }
+    let name = std.path.file_name(t.record.cwd) ?? "shell"
+    if !t.problem.is_empty() && !context_text(name, 256) { return "shell" }
+    name
+}
+
+fn Tab.unwatch(mut t: Tab) needs { ui.WindowHost } {
+    if move std.mem.take(mut t.wake) is .Some(w) { w.close() }
+}
+
+fn Tab.render(mut t: Tab, hz: f32 = 60.0) {
+    let now = std.perf.now_ns()
+    if !t.dirty || t.sync_until > now { return }
+    // A fast PTY can wake the host hundreds of times per frame. Keep parsing
+    // every byte, but coalesce output-only repaints to the display cadence.
+    // Direct UI changes still request a frame immediately.
+    t.next_output_frame = now + (1_000_000_000.0 / std.num.clamp(hz, 30.0, 240.0)).to_u64()
+    t.term.snapshot_into(mut t.frame)
+    t.term.clear_dirty()
+    t.dirty = false
+}
+
+fn Tab.output_due(t: Tab) -> u64 {
+    std.num.max(t.sync_until, t.next_output_frame)
+}
+
+fn Tab.scroll(mut t: Tab, target: vt.ScrollTarget) {
+    t.term.scroll(target)
+    t.dirty = true
+}
+
+fn Tab.queue(mut t: Tab, move data: std.bytes.Bytes) fails { Error } {
+    if !t.out.send(move data, .User) {
+        t.commands.skip()
+        fail Error { message: "The terminal is busy. Input was skipped." }
+    }
+}
+
+fn Tab.type_bytes(mut t: Tab, move data: std.bytes.Bytes) fails { Error } {
+    if data.is_empty() { return }
+    t.queue(move data)?
+    t.term.clear_selection()
+    t.gesture = .None
+    if t.term.viewport_offset() != 0 { t.scroll(.Bottom) }
+    // Let the shell's echo through on the very next read.
+    t.next_output_frame = 0
+}
+
+fn Tab.focus(mut t: Tab, focused: bool) {
+    let bytes = t.term.encode_focus(focused)
+    let _ = t.out.send(move bytes, .Protocol)
+    if focused { t.attention = false } else { t.gesture = .None }
+}
+
+@derive(Copy, Eq)
+priv enum SearchAction { Case, Word, Pattern, Selection, Previous, Next }
+
+priv enum Action {
+    Shortcut(Shortcut)
+    Profile(str)
+    Preset(str)
+    Sidebar
+    FocusSidebar
+    Select(u64)
+}
+
+priv struct Choice {
+    label: str
+    hint: str = ""
+    action: Action
+}
+
+priv struct Palette {
+    query: str = ""
+    choices: Vec<Choice> = []
+    index: u64 = 0
+}
+
+priv enum Overlay {
+    None
+    Find
+    Settings(Settings)
+    Palette(Palette)
+    Rename { id: u64, value: str }
+    Paste { id: u64, text: str }
+}
+
+priv enum Msg {
+    Do(Action)
+    Close(u64)
+    Retry(u64)
+    Profiles
+    DragTab { id: u64, event: ui.DragEvent }
+    PageTabs(i64)
+    Resize { right: bool, event: ui.DragEvent }
+    Edit(SettingMsg)
+    Pointer { id: u64, event: ui.InputEvent }
+    Text(str)
+    Choose(u64)
+    Navigate(i64)
+    Search(SearchAction)
+    Accept
+    Dismiss
+    Section(str)
+    Directory(str)
+    FullscreenNow
+    Project { generation: u64, action: ContextAction }
+    Nudge { right: bool, delta: i64 }
+}
+
+@derive(Copy)
+priv struct Reorder {
+    id: u64
+    target: u64
+}
+
+enum ContextAction {
+    Review
+    Trust
+    Forget
+    EditManifest
+    Task(str)
+    ReviewDeploy
+    DeployPage(i64)
+    TrustDeploy
+    DeployMenu
+    SelectDeploy(u64)
+    RunDeploy
+}
+
+struct Context {
+    review: bool = false
+    deploy_review: bool = false
+    deploy_page: u64 = 0
+    deploy_approved: bool = false
+    deploy_menu: bool = false
+    operation: Option<u64> = .None
+    id: u64 = 0
+    directory: str = ""
+    project: Option<TrustedProject> = .None
+    rejected_manifest: Option<str> = .None
+    deploy: Option<DeployGraph> = .None
+    project_error: str = ""
+    deploy_error: str = ""
+    generation: u64 = 0
+    pending: bool = false
+    due: u64 = 0
+}
+
+priv struct Desk {
+    config: AppConfig
+    stored: Option<str>
+    remember: bool
+    home: str
+    metrics: Metrics = Metrics {}
+    bindings: Shortcuts = Shortcuts {}
+    art: Backdrop = Backdrop {}
+    width: f32
+    height: f32
+    left_inset: f32 = 0.0
+    top_inset: f32 = 0.0
+    right_inset: f32 = 0.0
+    rail: f32 = 180.0
+    tabs: Vec<Tab> = []
+    first: u64 = 0
+    active: u64 = 0
+    next: u64 = 1
+    drag: Option<Reorder> = .None
+    overlay: Overlay = .None
+    context: Context = Context {}
+    directories: Vec<DirectoryHistoryEntry> = []
+    sidebar_focus: bool = false
+    fullscreen: bool = false
+    select_all: bool = false
+    focused: bool = true
+    cursor_on: bool = true
+    blink_at: u64 = 0
+    preedit: str = ""
+    held_keys: Vec<i32> = []
+    reset_ime: bool = false
+    discard_commit: bool = false
+    reveal_row: bool = false
+    primary: str = ""
+    notice: str = ""
+    notice_until: u64 = 0
+    ring_until: u64 = 0
+    pending: Vec<Msg> = []
+    focus: ui.Id = ui.Id.none()
+    changed: bool = true
+    tabs_due: u64 = 0
+    config_due: u64 = 0
+    cwd_due: u64 = 0
+    resize_due: u64 = 0
+    window_due: u64 = 0
+    exiting: bool = false
+}
+
+fn Desk.notify(mut d: Desk, move text: str) {
+    d.notice = move text
+    d.notice_until = std.perf.now_ns() + 4_000_000_000
+    d.changed = true
+}
+
+fn Desk.wake_cursor(mut d: Desk) {
+    d.blink_at = std.perf.now_ns() + 580_000_000
+    d.cursor_on = true
+    d.changed = true
+}
+
+fn Desk.mark_tabs(mut d: Desk) {
+    if d.remember && d.tabs_due == 0 { d.tabs_due = std.perf.now_ns() + 300_000_000 }
+}
+
+fn Desk.mark_config(mut d: Desk) {
+    if d.config_due == 0 { d.config_due = std.perf.now_ns() + 350_000_000 }
+}
+
+fn Desk.index(d: Desk, id: u64) -> Option<u64> {
+    d.tabs.find_index { t => t.id == id }
+}
+
+fn Desk.vertical(d: Desk) -> bool { d.config.tab_layout == "vertical" }
+
+fn Desk.custom_chrome(d: Desk) -> bool {
+    std.os.target() is .MacOs && !d.vertical() && d.config.window_chrome == "custom"
+}
+
+fn Desk.left(d: Desk) -> f32 {
+    if !d.vertical() { return 0.0 }
+    std.num.min(d.rail, std.num.max(144.0, d.width * 0.38))
+}
+
+fn Desk.right(d: Desk) -> f32 {
+    let ctx = d.config.context_actions
+    if !ctx.enabled || ctx.panel_collapsed { return 0.0 }
+    std.num.min(ctx.sidebar_width.to_f32(), std.num.min(d.width * 0.5, std.num.max(100.0, d.width - d.left() - 300.0)))
+}
+
+fn Desk.top(d: Desk) -> f32 {
+    if d.custom_chrome() { return std.num.max(BAR, d.top_inset) }
+    d.top_inset + if d.vertical() { 0.0 } else { BAR }
+}
+
+fn Desk.size(d: Desk) -> vt.GridSize {
+    d.metrics.grid(d.width - d.left() - d.right(), d.height - d.top())
+}
+
+fn Desk.plugin(d: Desk, id: str) -> bool {
+    let ctx = d.config.context_actions
+    if !ctx.enabled { return false }
+    if plugin_index(ctx, id) is .Some(i) { return ctx.plugins[i].enabled }
+    false
+}
+
+fn Desk.invalidate_context(mut d: Desk) {
+    d.context = Context { generation: d.context.generation + 1 }
+    d.changed = true
+}
+
+// The native host keeps marked text across cursor moves. Dropping only
+// the drawn preview could commit text intended for another child or field.
+fn Desk.reset_input(mut d: Desk) {
+    d.preedit = ""
+    d.held_keys.clear()
+    d.reset_ime = true
+    d.discard_commit = true
+}
+
+fn Desk.dismiss(mut d: Desk) {
+    if d.overlay is .Find && d.active < d.tabs.len() {
+        let t = d.tabs[d.active]
+        d.tabs[d.active].find = Find.open(t.term)
+        d.tabs[d.active].find_due = 0
+    }
+    d.overlay = .None
+    d.focus = ui.Id.none()
+    d.reset_input()
+    d.select_all = false
+    d.sidebar_focus = false
+    d.wake_cursor()
+}

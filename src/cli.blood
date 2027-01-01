@@ -1,0 +1,165 @@
+namespace phantom
+
+pub struct Launch {
+    pub cwd: Option<str>
+    pub remember_tabs: bool
+}
+
+pub enum Dispatch {
+    Gui(Launch)
+    Exit(u8)
+}
+
+pub enum CliCommand {
+    Launch(Option<str>)
+    Help
+    Validate(str)
+    Install { target: SkillTarget, mode: InstallMode }
+}
+
+priv const CLI_HELP: str = r#"Phantom Terminal
+
+Usage:
+  phantom [--cwd <directory> | --normal]
+  phantom context validate [directory]
+  phantom skill install [--target all|codex|claude] [--force]
+"#
+
+/// Recognize subcommands only in first position. Desktop launchers can pass
+/// other arguments, so only explicit --cwd requests suppress session restore.
+pub fn parse_cli(args: [str]) -> CliCommand fails { Error } {
+    if args.len() == 0 { return .Launch(.None) }
+    match args[0] {
+        "help" | "--help" | "-h" => {
+            if args.len() != 1 { fail Error { message: "help does not accept arguments" } }
+            .Help
+        }
+        "context" => {
+            if args.len() < 2 || args[1] != "validate" || args.len() > 3 {
+                fail Error { message: "usage: phantom context validate [directory]" }
+            }
+            .Validate(if args.len() == 3 { args[2].clone() } else { "." })
+        }
+        "skill" => parse_skill_args(args)?
+        _ => .Launch(requested_cwd(args))
+    }
+}
+
+priv fn parse_skill_args(args: [str]) -> CliCommand fails { Error } {
+    if args.len() < 2 || args[1] != "install" {
+        fail Error { message: "usage: phantom skill install [--target all|codex|claude] [--force]" }
+    }
+    let target: Option<SkillTarget> = .None
+    let mode: InstallMode = .Normal
+    let i: u64 = 2
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "--force" {
+            if mode is .Force { fail Error { message: "--force may only be supplied once" } }
+            mode = .Force
+            continue
+        }
+        let value = if arg == "--target" {
+            if i == args.len() { fail Error { message: "--target requires all, codex, or claude" } }
+            i += 1
+            args[i - 1].clone()
+        } else {
+            arg.strip_prefix("--target=") catch {
+                std.NotFound { .. } => fail Error { message: "unknown skill install argument '$arg'" }
+            }
+        }
+        if target.is_some() { fail Error { message: "--target may only be supplied once" } }
+        target = .Some(match value {
+            "all" => .All
+            "codex" => .Codex
+            "claude" => .Claude
+            _ => fail Error { message: "--target requires all, codex, or claude" }
+        })
+    }
+    .Install { target: target ?? .All, mode }
+}
+
+priv fn requested_cwd(args: [str]) -> Option<str> {
+    for arg in args {
+        if arg == "--normal" { return .None }
+    }
+    for i in 0..args.len() {
+        if args[i] == "--cwd" && i + 1 < args.len() {
+            let next = args[i + 1]
+            if !next.is_empty() && !next.starts_with("-") { return .Some(next.clone()) }
+        }
+        if args[i].starts_with("--cwd=") && args[i] != "--cwd=" {
+            return try args[i].strip_prefix("--cwd=")
+        }
+    }
+    .None
+}
+
+priv fn launch_path(arg: str) -> str {
+    let rest = arg.strip_prefix("file://") ?? return arg.clone()
+    let path = if rest.starts_with("localhost/") {
+        rest.strip_prefix("localhost") ?? rest
+    } else {
+        rest
+    }
+    if !path.starts_with("/") { return arg.clone() }
+    let decoded = ""
+    std.enc.push_percent_decode(mut decoded, path) catch { std.Malformed { .. } => return arg.clone() }
+    decoded
+}
+
+priv fn resolve_launch(arg: str) -> Launch needs { std.os.Libc, std.sys.Fs } fails { Error } {
+    let path = launch_path(arg)
+    let meta = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { kind, .. } => fail Error { message: "invalid --cwd '$path': $kind" }
+    }
+    // For a symlink to a file the requested containing directory still wins.
+    let parent = if meta.kind is .Dir { path.clone() } else { std.path.parent(path) ?? "." }
+    let cwd = canonical_dir(if parent.is_empty() { "." } else { parent }) catch {
+        Error { message } => fail Error { message: "invalid --cwd '$path': $message" }
+    }
+    Launch { cwd: .Some(cwd), remember_tabs: false }
+}
+
+priv fn validate_directory(directory: str) -> str needs { std.os.Libc, std.sys.Fs } fails { Error } {
+    let .Some(project) = load_project(directory)? else {
+        fail Error { message: "$directory does not contain .phantom.yml" }
+    }
+    let count = project.tasks.len()
+    let label = if count == 1 { "tab" } else { "tabs" }
+    let path = std.text.escape_term_hazards(std.path.join(project.root, ".phantom.yml"))
+    let name = std.text.escape_term_hazards(project.name)
+    "Valid .phantom.yml: $name ($count $label) at $path\n"
+}
+
+priv fn run_cli(command: CliCommand) -> Dispatch
+    needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Error } {
+    let output = match command {
+        .Launch(.Some(path)) => return .Gui(resolve_launch(path)?)
+        .Launch(.None) => return .Gui(Launch { cwd: .None, remember_tabs: true })
+        .Help => CLI_HELP
+        .Validate(directory) => validate_directory(directory)?
+        .Install { target, mode } => install_skill(target, mode)?
+    }
+    std.sys.Stdio.write_out(output) catch {
+        std.sys.IoError { kind, .. } => fail Error { message: "could not write output: $kind" }
+    }
+    .Exit(0)
+}
+
+/// Finish CLI work before the caller initializes window, PTY or session state.
+pub fn dispatch(args: [str]) -> Dispatch needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let command = parse_cli(args) catch {
+        Error { message } => {
+            std.sys.Stdio.eprintln("phantom: ${std.text.escape_term_hazards(message)}")
+            return .Exit(2)
+        }
+    }
+    run_cli(command) catch {
+        Error { message } => {
+            std.sys.Stdio.eprintln("phantom: ${std.text.escape_term_hazards(message)}")
+            .Exit(1)
+        }
+    }
+}

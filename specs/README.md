@@ -1,7 +1,7 @@
 # Phantom Terminal specifications
 
 This directory is the canonical home for product and architecture requirements
-that span multiple crates. Existing repository documentation remains normative
+that span multiple modules. Existing repository documentation remains normative
 for the areas it owns:
 
 - [`../AGENTS.md`](../AGENTS.md) owns security and engineering constraints.

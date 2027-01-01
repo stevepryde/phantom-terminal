@@ -1,0 +1,69 @@
+namespace phantom
+
+// Reference-only, scoped to a single live terminal. Neither input nor counts
+// are serializable. A row has no actions.
+priv struct Usage {
+    text: str
+    count: u64
+    last: u64
+}
+
+priv struct Commands {
+    line: str = ""
+    ignored: bool = false
+    sequence: u64 = 0
+    top: Vec<Usage> = []
+}
+
+fn Commands.skip(mut c: Commands) {
+    c.line = ""
+    c.ignored = true
+}
+
+priv fn shell_prompt(t: vt.Terminal, mode: pty.LineMode) -> bool {
+    if t.is_alt_screen() || mode is .CanonicalNoEcho | .Unknown { return false }
+    let cursor = t.cursor()
+    if !cursor.visible || cursor.col == 0 { return false }
+    let line = t.row_text(cursor.row)
+    let end: u64 = 0
+    let col: u64 = 0
+    while end < line.len() && col < cursor.col {
+        let next = std.text.next_grapheme(line, end)
+        col += std.text.str_width_range(line, end, next)
+        end = next
+    }
+    let prefix = line[0..end].trim()
+    for symbol in ["$", "%", "#", ">", "❯", "➜"] {
+        if prefix.ends_with(symbol) { return true }
+    }
+    false
+}
+
+fn Commands.text(mut c: Commands, t: vt.Terminal, mode: pty.LineMode, input: str) {
+    if c.ignored || input.is_empty() { return }
+    if c.line.len() + input.len() > 4096 || !context_text(input, 4096, true) ||
+       (c.line.is_empty() && (input.trim_start().len() != input.len() || !shell_prompt(t, mode))) ||
+       mode is .CanonicalNoEcho | .Unknown || t.is_alt_screen() {
+        c.skip()
+        return
+    }
+    c.line.push(input)
+}
+
+fn Commands.submit(mut c: Commands, mode: pty.LineMode) {
+    let text = c.line.trim()
+    c.line = ""
+    c.ignored = false
+    if text.is_empty() || mode is .CanonicalNoEcho | .Unknown { return }
+    c.sequence += 1
+    let count: u64 = 1
+    if c.top.find_index({ u => u.text == text }) is .Some(i) {
+        count += c.top[i].count
+        let _ = c.top.remove(i) ?? return
+    }
+    c.top.push(Usage { text: move text, count, last: c.sequence })
+    c.top.sort_by { a, b =>
+        if a.count == b.count { b.last.cmp(a.last) } else { b.count.cmp(a.count) }
+    }
+    if c.top.len() > 256 { let _ = c.top.pop() ?? return }
+}

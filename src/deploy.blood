@@ -1,0 +1,151 @@
+namespace phantom
+
+@derive(std.Eq)
+pub struct DeployGraph {
+    pub root: str
+    pub project_name: str
+    pub operations: Vec<DeployOperation>
+    pub sources: Vec<DeploySource>
+}
+
+@derive(std.Eq)
+pub struct DeployOperation {
+    pub name: str
+    pub description: Option<str>
+}
+
+@derive(std.Eq)
+pub struct DeploySource {
+    pub relative_path: str
+    pub source: str
+}
+
+priv const DEPLOY_SOURCE_LIMIT: u64 = 1_048_576
+priv const DEPLOY_FILE_LIMIT: u64 = 32
+
+priv fn deploy_text(doc: yaml.Doc, node: yaml.NodeId, limit: u64) -> str fails { Error } {
+    let value = config_string(doc, node)?
+    if !context_text(value, limit) { fail Error { message: "Invalid text in deploy.yml." } }
+    value
+}
+
+priv fn deploy_child_path(parent: str, child: str) -> str fails { Error } {
+    if child.starts_with("/") || child.contains("{{") || child.contains("}}") {
+        fail Error { message: "Deploy config paths must be static and relative." }
+    }
+    let dir = std.path.parent(parent) ?? ""
+    let path = std.path.normalize(std.path.join(dir, child))
+    if path == "." || path == ".." || path.starts_with("../") || !context_text(path, 4096) {
+        fail Error { message: "Deploy config path leaves the project or is invalid." }
+    }
+    path
+}
+
+priv fn deploy_stage_type(doc: yaml.Doc, stage: yaml.NodeId) -> str fails { Error } {
+    if !(doc.kind(stage) is .Map) { fail Error { message: "Expected a deploy stage mapping." } }
+    let .Some(kind) = doc.get(stage, "type") else { return "" }
+    config_string(doc, kind)?
+}
+
+priv fn deploy_submenu(doc: yaml.Doc, stages: yaml.NodeId) -> bool fails { Error } {
+    if doc.child_count(stages) != 1 { return false }
+    let stage = config_child(doc, stages, 0)?
+    if deploy_stage_type(doc, stage)? != "deploy" { return false }
+    let .Some(operation) = doc.get(stage, "operation") else { return true }
+    doc.is_null(operation)
+}
+
+priv fn deploy_links(doc: yaml.Doc, parent: str, stages: yaml.NodeId, mut paths: Vec<str>) fails { Error } {
+    if !(doc.kind(stages) is .Seq) { fail Error { message: "Expected a list of deploy stages." } }
+    let cursor = doc.first_child(stages)
+    while cursor is .Some(stage) {
+        match deploy_stage_type(doc, stage)? {
+            "deploy" => {
+                let raw = deploy_text(doc, required_field(doc, stage, "path")?, 4096)?
+                let path = deploy_child_path(parent, raw)?
+                if !paths.contains(path) {
+                    if paths.len() >= DEPLOY_FILE_LIMIT { fail Error { message: "Too many linked deploy configs." } }
+                    paths.push(move path)
+                }
+            }
+            "parallel" => deploy_links(doc, parent, required_field(doc, stage, "stages")?, mut paths)?
+            _ => {}
+        }
+        cursor = doc.next_child(stages, stage)
+    }
+}
+
+// Only root operations belong in the dropdown. Follow calls from real
+// operations, but never import a submenu or let it add files to the graph.
+priv fn parse_deploy(mut graph: DeployGraph, path: str, source: str) -> Vec<str> fails { Error } {
+    let doc = context_yaml(source, "deploy.yml", DEPLOY_SOURCE_LIMIT)?
+    let root = config_root(doc)?
+    let current = path == "deploy.yml"
+    if current {
+        graph.project_name = deploy_text(doc, required_field(doc, root, "name")?, 256)?
+    }
+    let ops = required_field(doc, root, "operation")?
+    if !(doc.kind(ops) is .Map) { fail Error { message: "Expected a deploy operation mapping." } }
+    let paths: Vec<str> = []
+    let cursor = doc.first_child(ops)
+    while cursor is .Some(key) {
+        let name = deploy_text(doc, key, 256)?
+        let .Some(op) = doc.next_child(ops, key) else { fail Error { message: "Missing deploy operation." } }
+        cursor = doc.next_child(ops, op)
+        let stages = required_field(doc, op, "stage")?
+        if !(doc.kind(stages) is .Seq) { fail Error { message: "Expected a list of deploy stages." } }
+        if deploy_submenu(doc, stages)? { continue }
+        deploy_links(doc, path, stages, mut paths)?
+        if current {
+            if graph.operations.len() >= 256 { fail Error { message: "Too many deploy operations." } }
+            let description: Option<str> = .None
+            if doc.get(op, "description") is .Some(field) && !doc.is_null(field) {
+                description = .Some(deploy_text(doc, field, 1024)?)
+            }
+            graph.operations.push(DeployOperation { name: move name, description: move description })
+        }
+    }
+    paths
+}
+
+priv fn collect_deploy(mut graph: DeployGraph, path: str, depth: u64, mut remaining: u64)
+    needs { std.os.Libc, std.sys.Fs } fails { Error } {
+    if depth > 8 { fail Error { message: "Deploy configs exceed eight levels of nesting." } }
+    // Calls between operations may legitimately revisit the same file.
+    for prior in graph.sources {
+        if prior.relative_path == path { return }
+    }
+    if graph.sources.len() >= DEPLOY_FILE_LIMIT { fail Error { message: "Too many linked deploy configs." } }
+    let .Some(source) = read_context_file(std.path.join(graph.root, path), remaining)? else {
+        if depth == 0 { return }
+        fail Error { message: "Missing linked deploy configuration." }
+    }
+    let links = parse_deploy(mut graph, path, source)?
+    remaining -= source.len()
+    graph.sources.push(DeploySource { relative_path: path.clone(), source: move source })
+    for link in links { collect_deploy(mut graph, link, depth + 1, mut remaining)? }
+}
+
+pub fn load_deploy(path: str) -> Option<DeployGraph> needs { std.os.Libc, std.sys.Fs } fails { Error } {
+    let graph = DeployGraph { root: canonical_dir(path)?, project_name: "", operations: [], sources: [] }
+    let budget = DEPLOY_SOURCE_LIMIT
+    collect_deploy(mut graph, "deploy.yml", 0, mut budget)?
+    if graph.sources.is_empty() { return .None }
+    graph.sources.sort_by { a, b => std.Ord.cmp(a.relative_path, b.relative_path) }
+    .Some(move graph)
+}
+
+pub fn verify_deploy(graph: DeployGraph) needs { std.os.Libc, std.sys.Fs } fails { Error } {
+    let .Some(current) = load_deploy(graph.root)? else { fail Error { message: "deploy.yml no longer exists." } }
+    if graph != current { fail Error { message: "Deploy configuration changed since discovery." } }
+}
+
+/// Resolve the provider executable before this final recheck. spdeploy
+/// accepts paths, so keep the check immediately adjacent to dispatch.
+pub fn deploy_run(graph: DeployGraph, name: str) -> ContextRun
+    needs { std.os.Libc, std.sys.Fs } fails { Error } {
+    if !graph.operations.any({ op => op.name == name }) { fail Error { message: "Unknown deploy operation." } }
+    verify_deploy(graph)?
+    let file = std.path.join(graph.root, "deploy.yml")
+    ContextRun { program: "spdeploy", args: ["--config", move file, "--operation=$name"] }
+}

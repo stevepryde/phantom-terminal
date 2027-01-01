@@ -1,0 +1,523 @@
+namespace phantom
+
+pub const MAX_TABS: u64 = 128
+
+/// Only restoration metadata belongs on disk. An empty id or profile denotes
+/// a legacy SQL NULL. Position in the list determines sort_order.
+pub struct TabRecord {
+    pub id: str = ""
+    pub title: str = ""
+    pub cwd: str = ""
+    pub is_active: bool = false
+    pub shell_profile_id: str = ""
+    pub created_at: str = ""
+    pub updated_at: str = ""
+}
+
+pub linear struct Store {
+    priv db: u64
+    priv file: std.os.Fd
+    priv lock: Option<std.os.Fd>
+    priv config_write_blocked: bool = false
+}
+
+priv const STORE_FILE: str = "phantom.db"
+priv const STORE_LOCK: str = "remembered-tabs.lock"
+
+priv fn store_path() -> str needs { std.sys.Env } fails { Error } {
+    if std.os.target() is .Linux {
+        if std.sys.Env.var("XDG_DATA_HOME") is .Some(base) && base.starts_with("/") {
+            return "$base/terminal"
+        }
+    }
+    let .Some(home) = std.sys.home_dir() else {
+        fail Error { message: "Cannot locate the session data directory" }
+    }
+    if std.os.target() is .MacOs { return "$home/Library/Application Support/com.phantom.terminal" }
+    "$home/.local/share/terminal"
+}
+
+priv fn store_ancestor(fd: std.os.BorrowedFd) needs { std.os.Libc, StoreSys } fails { Error } {
+    let st = fd.fstat() ?? fail Error { message: "Cannot inspect session directory" }
+    let owner = std.sys.stat_uid(st)
+    let mode = std.sys.stat_mode(st)
+    // Sticky root-owned directories protect owner-created entries under /tmp.
+    let sticky = owner == 0 && (mode & 0o1000) != 0
+    if (owner != 0 && owner != StoreSys.euid()) || ((mode & 0o022) != 0 && !sticky) ||
+        (fd.has_extended_acl() ?? true) {
+        fail Error { message: "Unsafe ownership or permissions above session directory" }
+    }
+}
+
+priv fn store_private(fd: std.os.BorrowedFd, directory: bool)
+    needs { std.os.Libc, StoreSys } fails { Error } {
+    let st = fd.fstat() ?? fail Error { message: "Cannot inspect session file" }
+    let meta = std.sys.stat_meta(st)
+    if std.sys.stat_uid(st) != StoreSys.euid() ||
+        (!directory && (meta.kind != .File || meta.nlink != 1)) ||
+        (directory && meta.kind != .Dir) {
+        fail Error { message: "Session path must be privately owned and unlinked elsewhere" }
+    }
+    let want: u16 = if directory { 0o700 } else { 0o600 }
+    if (meta.mode & 0o7777) != want {
+        std.os.fchmod(fd.raw_fd(), want.to_u32()) ?? fail Error { message: "Cannot restrict session permissions" }
+    }
+    if std.os.target() is .MacOs {
+        if (fd.has_extended_acl() ?? fail Error { message: "Cannot inspect session ACL" }) {
+            let acl = StoreSys.empty_acl(0)
+            if acl == 0 { fail Error { message: "Cannot create private session ACL" } }
+            let result = StoreSys.set_acl(fd.raw_fd(), acl, 0x100)
+            let _ = StoreSys.free_acl(acl)
+            if result != 0 { fail Error { message: "Cannot clear session ACL" } }
+        }
+    }
+    let actual = fd.fstat() ?? fail Error { message: "Cannot verify session permissions" }
+    if (std.sys.stat_mode(actual) & 0o7777) != want || (fd.has_extended_acl() ?? true) {
+        fail Error { message: "Cannot establish owner-only session permissions" }
+    }
+}
+
+priv fn store_child(parent: std.os.DirFd, name: str, create: bool) -> std.os.DirFd
+    needs { std.os.Libc } fails { Error } {
+    match try parent.open_dir_at_nofollow(name) {
+        .Ok(dir) => return move dir,
+        .Err(e) => if !create || e.code != std.os.ENOENT {
+            fail Error { message: "Unsafe or inaccessible session directory" }
+        },
+    }
+    match try parent.mkdir_at_bytes(name, 0o700) {
+        .Ok => (),
+        .Err(e) => if e.code != std.os.EEXIST {
+            fail Error { message: "Cannot create session directory" }
+        },
+    }
+    parent.open_dir_at_nofollow(name) ?? fail Error { message: "Cannot open new session directory" }
+}
+
+priv fn store_directory(path: str, create: bool) -> std.os.DirFd
+    needs { std.os.Libc, StoreSys } fails { Error } {
+    if !path.starts_with("/") || path.ends_with("/") || path.contains("\0") {
+        fail Error { message: "Session directory must have an absolute path" }
+    }
+    let parts = path.split("/")
+    for name in parts {
+        if name == ".." || name == "." { fail Error { message: "Unsafe session directory path" } }
+    }
+    let dir = std.os.DirFd.open_dir_nofollow("/") ?? fail Error { message: "Cannot open filesystem root" }
+    errdefer std.os.DirFd.close_quiet(move dir)
+    for name in parts {
+        if name.is_empty() { continue }
+        store_ancestor(dir.borrow())?
+        let next = store_child(dir, name, create)?
+        std.os.DirFd.close_quiet(move dir)
+        dir = move next
+    }
+    store_private(dir.borrow(), true)?
+    move dir
+}
+
+priv fn store_file(dir: std.os.DirFd, name: str) -> std.os.Fd
+    needs { std.os.Libc, StoreSys } fails { Error } {
+    let flags = std.os.O_RDWR | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd = dir.open_at_bytes(name, flags | std.os.O_CREAT, 0o600) ??
+        fail Error { message: "Unsafe or inaccessible session file" }
+    errdefer std.os.close_quiet(move fd)
+    store_private(fd.borrow(), false)?
+    move fd
+}
+
+priv fn store_lock(dir: std.os.DirFd, remember: bool) -> Option<std.os.Fd>
+    needs { std.os.Libc, StoreSys } fails { Error } {
+    if !remember { return .None }
+    let fd = store_file(dir, STORE_LOCK)?
+    errdefer std.os.close_quiet(move fd)
+    match try std.os.flock(fd, .ExclusiveNonBlocking) {
+        .Ok => (),
+        .Err(e) => {
+            if e.code == std.os.EAGAIN {
+                fail Error { message: "Another normal Phantom instance already owns remembered tab state" }
+            }
+            fail Error { message: "Cannot lock remembered tab state" }
+        },
+    }
+    .Some(move fd)
+}
+
+priv fn store_unlock(move lock: Option<std.os.Fd>) needs { std.os.Libc } {
+    if move lock is .Some(fd) { std.os.close_quiet(move fd) }
+}
+
+priv fn store_sidecars(dir: std.os.DirFd, opening: bool)
+    needs { std.os.Libc, StoreSys } fails { Error } {
+    for name in ["phantom.db-wal", "phantom.db-shm", "phantom.db-journal"] {
+        let st = match try dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) {
+            .Ok(st) => st,
+            .Err(e) => {
+                if e.code == std.os.ENOENT { continue }
+                fail Error { message: "Cannot inspect session sidecar" }
+            },
+        }
+        let meta = std.sys.stat_meta(st)
+        if meta.kind != .File || meta.nlink != 1 || std.sys.stat_uid(st) != StoreSys.euid() {
+            fail Error { message: "Unsafe session sidecar" }
+        }
+        if opening {
+            let flags = std.os.O_RDWR | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow()
+            let fd = dir.open_at_bytes(name, flags, 0) ?? fail Error { message: "Cannot open session sidecar" }
+            defer std.os.close_quiet(move fd)
+            store_private(fd.borrow(), false)?
+        } else if (meta.mode & 0o7777) != 0o600 {
+            // Closing another handle to SQLite's SHM file can drop process
+            // locks. Recheck only metadata once the connection is live.
+            fail Error { message: "Session sidecar is not private" }
+        }
+    }
+}
+
+priv fn store_same_file(fd: std.os.BorrowedFd, current: std.sys.CStat)
+    needs { std.os.Libc } fails { Error } {
+    let expected = fd.fstat() ?? fail Error { message: "Cannot inspect session file identity" }
+    let id = std.sys.stat_meta(expected).file_id()
+    if id.is_none() || id != std.sys.stat_meta(current).file_id() {
+        fail Error { message: "Session path changed while opening" }
+    }
+}
+
+priv fn store_identity(path: str, dir: std.os.DirFd, file: std.os.Fd, lock: Option<std.os.Fd>)
+    needs { std.os.Libc, StoreSys } fails { Error } {
+    let current = store_directory(path, false)?
+    defer std.os.DirFd.close_quiet(move current)
+    let st = current.borrow().fstat() ?? fail Error { message: "Cannot verify session directory" }
+    store_same_file(dir.borrow(), st)?
+    let db = current.fstatat(STORE_FILE, std.os.AT_SYMLINK_NOFOLLOW) ??
+        fail Error { message: "Cannot verify session database" }
+    store_same_file(file.borrow(), db)?
+    store_private(file.borrow(), false)?
+    if lock is .Some(fd) {
+        let entry = current.fstatat(STORE_LOCK, std.os.AT_SYMLINK_NOFOLLOW) ??
+            fail Error { message: "Cannot verify session lock" }
+        store_same_file(fd.borrow(), entry)?
+    }
+}
+
+pub fn Store.open(remember: bool) -> Store
+    needs { std.sys.Env, std.os.Libc, StoreSys } fails { Error } {
+    open_store_at(store_path()?, remember)?
+}
+
+priv fn open_store_at(path: str, remember: bool) -> Store
+    needs { std.os.Libc, StoreSys } fails { Error } {
+    let dir = store_directory(path, true)?
+    defer std.os.DirFd.close_quiet(move dir)
+    // Only the normal owner may touch remembered tabs. The separate lock
+    // survives replacing a SQLite transaction and closes on exec or exit.
+    let lock = store_lock(dir, remember)?
+    errdefer store_unlock(move lock)
+    let file = store_file(dir, STORE_FILE)?
+    errdefer std.os.close_quiet(move file)
+    store_sidecars(dir, true)?
+    let db = sql_open("$path/$STORE_FILE")?
+    errdefer sql_close(db)
+    store_identity(path, dir, file, lock)?
+    store_migrate(db)?
+    store_sidecars(dir, false)?
+    store_identity(path, dir, file, lock)?
+    Store { db, file: move file, lock: move lock }
+}
+
+pub fn Store.close(move s: Store) needs { std.os.Libc, StoreSys } {
+    let Store { db, file, lock, .. } = move s
+    sql_close(db)
+    std.os.close_quiet(move file)
+    store_unlock(move lock)
+}
+
+// The old, unversioned store has five required tab columns and up to four
+// additive text fields. Do not migrate a different or newer database, or
+// write through views or triggers supplied by the file.
+priv fn store_schema(db: u64) -> Vec<str> needs { StoreSys } fails { Error } {
+    if sql_scalar(db, "PRAGMA user_version")? != 0 ||
+        sql_scalar(db, "SELECT count(*) FROM sqlite_master WHERE NOT ((type='table' AND name IN ('tabs','config')) OR (type='index' AND name='sqlite_autoindex_config_1' AND sql IS NULL))")? != 0 {
+        fail Error { message: "Unsupported session database schema" }
+    }
+    let names = Vec.new<str>()
+    let stmt = sql_prepare(db, "PRAGMA table_xinfo(tabs)")?
+    defer sql_finalize(move stmt)
+    while sql_next(stmt)? {
+        let name = sql_text(stmt, 1, 32)?
+        let declared = sql_text(stmt, 2, 16)?
+        let expected = match name {
+            "id" | "sort_order" | "is_active" => "INTEGER",
+            "title" | "cwd" | "tab_uid" | "shell_profile_id" | "created_at" | "updated_at" => "TEXT",
+            _ => fail Error { message: "Unknown session tab field" },
+        }
+        if declared != expected || sql_int(stmt, 6)? != 0 || (name == "id") != (sql_int(stmt, 5)? == 1) {
+            fail Error { message: "Unsupported session tab schema" }
+        }
+        names.push(move name)
+    }
+    if !names.is_empty() {
+        for name in ["id", "title", "cwd", "sort_order", "is_active"] {
+            if !names.contains(name) { fail Error { message: "Incomplete session tab schema" } }
+        }
+    }
+    let fields = sql_prepare(db, "PRAGMA table_xinfo(config)")?
+    defer sql_finalize(move fields)
+    let count: u64 = 0
+    while sql_next(fields)? {
+        let name = sql_text(fields, 1, 32)?
+        if (name != "key" && name != "value") || sql_text(fields, 2, 16)? != "TEXT" ||
+            sql_int(fields, 6)? != 0 || (name == "key") != (sql_int(fields, 5)? == 1) {
+            fail Error { message: "Unsupported settings schema" }
+        }
+        count += 1
+    }
+    if count == 1 { fail Error { message: "Incomplete settings schema" } }
+    names
+}
+
+priv fn store_migrate(db: u64) needs { StoreSys } fails { Error } {
+    sql_exec(db, "PRAGMA trusted_schema=OFF")?
+    sql_exec(db, "PRAGMA temp_store=MEMORY")?
+    if sql_scalar(db, "PRAGMA secure_delete=ON")? != 1 {
+        fail Error { message: "Cannot enable secure deletion for session data" }
+    }
+    let _ = store_schema(db)?
+    {
+        let stmt = sql_prepare(db, "PRAGMA journal_mode=WAL")?
+        defer sql_finalize(move stmt)
+        if !sql_next(stmt)? || sql_text(stmt, 0, 16)? != "wal" {
+            fail Error { message: "Cannot enable session journaling" }
+        }
+    }
+    sql_exec(db, "BEGIN IMMEDIATE")?
+    errdefer sql_rollback(db)
+    let names = store_schema(db)?
+    if names.is_empty() {
+        sql_exec(db, """
+            CREATE TABLE tabs (
+                id INTEGER PRIMARY KEY, tab_uid TEXT, title TEXT NOT NULL, cwd TEXT NOT NULL,
+                sort_order INTEGER NOT NULL, is_active INTEGER NOT NULL DEFAULT 0,
+                shell_profile_id TEXT, created_at TEXT, updated_at TEXT
+            )
+            """)?
+    } else {
+        for name in ["shell_profile_id", "tab_uid", "created_at", "updated_at"] {
+            if !names.contains(name) { sql_exec(db, "ALTER TABLE tabs ADD COLUMN $name TEXT")? }
+        }
+    }
+    sql_exec(db, "CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL)")?
+    sql_exec(db, "COMMIT")?
+}
+
+priv fn store_begin(db: u64) needs { StoreSys } fails { Error } {
+    sql_exec(db, "BEGIN IMMEDIATE")?
+    errdefer sql_rollback(db)
+    let _ = store_schema(db)?
+}
+
+priv fn restore_sql_limit(db: u64, old: i32) needs { StoreSys } {
+    let _ = StoreSys.limit(db, 0, old)
+}
+
+pub fn Store.load_tabs(s: Store) -> Vec<TabRecord> needs { StoreSys } fails { Error } {
+    let tabs = Vec.new<TabRecord>()
+    if s.lock.is_none() { return tabs }
+    // Bound rows while SQLite reads and sorts them, before column conversion.
+    // SQLITE_LIMIT_LENGTH applies to the whole row including its record header.
+    let old = StoreSys.limit(s.db, 0, 8192)
+    defer restore_sql_limit(s.db, old)
+    let stmt = sql_prepare(s.db, """
+        SELECT tab_uid, title, cwd, sort_order, is_active, shell_profile_id, created_at, updated_at
+        FROM tabs ORDER BY sort_order, id LIMIT ${MAX_TABS + 1}
+        """)?
+    defer sql_finalize(move stmt)
+    while sql_next(stmt)? {
+        if tabs.len() >= MAX_TABS { fail Error { message: "Too many remembered tabs" } }
+        let _ = sql_int(stmt, 3)?
+        tabs.push(TabRecord {
+            id: sql_text(stmt, 0, 128, true)?,
+            title: sql_text(stmt, 1, 256)?,
+            cwd: sql_text(stmt, 2, 4096)?,
+            is_active: sql_int(stmt, 4)? != 0,
+            shell_profile_id: sql_text(stmt, 5, 128, true)?,
+            created_at: sql_text(stmt, 6, 64, true)?,
+            updated_at: sql_text(stmt, 7, 64, true)?,
+        })
+    }
+    tabs
+}
+
+priv fn check_tab_text(value: str, limit: u64) fails { Error } {
+    if value.len() > limit || value.contains("\0") {
+        fail Error { message: "Invalid or oversized remembered tab field" }
+    }
+}
+
+priv fn check_tab(t: TabRecord) fails { Error } {
+    check_tab_text(t.id, 128)?
+    check_tab_text(t.title, 256)?
+    check_tab_text(t.cwd, 4096)?
+    check_tab_text(t.shell_profile_id, 128)?
+    check_tab_text(t.created_at, 64)?
+    check_tab_text(t.updated_at, 64)?
+}
+
+priv fn remembered_cwd(tab: TabRecord, id: str, previous: [TabRecord]) -> str {
+    if !tab.cwd.trim().is_empty() { return tab.cwd.clone() }
+    if id.is_empty() { return "" }
+    for old in previous {
+        if old.id == id && !old.cwd.trim().is_empty() { return old.cwd.clone() }
+    }
+    ""
+}
+
+pub fn Store.save_tabs(s: Store, tabs: [TabRecord]) needs { StoreSys } fails { Error } {
+    if s.lock.is_none() || tabs.len() == 0 { return }
+    if tabs.len() > MAX_TABS { fail Error { message: "Too many tabs to remember" } }
+    let active: u64 = 0
+    let found = false
+    for i in 0..tabs.len() {
+        check_tab(tabs[i])?
+        if !found && tabs[i].is_active {
+            active = i
+            found = true
+        }
+    }
+
+    store_begin(s.db)?
+    errdefer sql_rollback(s.db)
+    let previous = s.load_tabs()?
+    sql_exec(s.db, "DELETE FROM tabs")?
+    let insert = sql_prepare(s.db, """
+        INSERT INTO tabs (tab_uid, title, cwd, sort_order, is_active, shell_profile_id, created_at, updated_at)
+        VALUES (NULLIF(?1,''), ?2, ?3, ?4, ?5, NULLIF(?6,''), NULLIF(?7,''), NULLIF(?8,''))
+        """)?
+    defer sql_finalize(move insert)
+    let seen = Vec.new<str>()
+    for i in 0..tabs.len() {
+        let tab = tabs[i]
+        let id = tab.id.trim()
+        if seen.contains(id) { id = "" }
+        let cwd = remembered_cwd(tab, id, previous)
+        sql_bind(insert, 1, id)?
+        sql_bind(insert, 2, tab.title)?
+        sql_bind(insert, 3, cwd)?
+        sql_check(StoreSys.bind_int(insert.raw, 4, i.to_i64()))?
+        sql_check(StoreSys.bind_int(insert.raw, 5, if i == active { 1 } else { 0 }))?
+        sql_bind(insert, 6, tab.shell_profile_id)?
+        sql_bind(insert, 7, tab.created_at)?
+        sql_bind(insert, 8, tab.updated_at)?
+        let _ = sql_next(insert)?
+        sql_check(StoreSys.reset(insert.raw))?
+        seen.push(move id)
+    }
+    sql_exec(s.db, "COMMIT")?
+}
+
+pub fn Store.clear_tabs(s: Store) needs { StoreSys } fails { Error } {
+    if s.lock.is_none() { return }
+    store_begin(s.db)?
+    errdefer sql_rollback(s.db)
+    sql_exec(s.db, "DELETE FROM tabs")?
+    sql_exec(s.db, "COMMIT")?
+}
+
+// Inspect SQLite storage type and byte length before materializing anything.
+// typeof(value) reads the record header. The incremental BLOB interface also
+// works on text, and counts embedded NULs and partial UTF-8 sequences.
+priv fn store_read_config(mut s: Store, max_bytes: u64) -> Option<str> needs { StoreSys } fails { Error } {
+    let stmt = sql_prepare(s.db, "SELECT rowid, typeof(value) FROM config WHERE key='app'")?
+    defer sql_finalize(move stmt)
+    if !sql_next(stmt)? { return .None }
+    if sql_text(stmt, 1, 16)? != "text" {
+        s.config_write_blocked = true
+        return .None
+    }
+    let blob: u64 = 0
+    sql_check(StoreSys.blob_open(s.db, c"main", c"config", c"value", sql_int(stmt, 0)?, 0, mut blob))?
+    defer sql_blob_close(blob)
+    let size = StoreSys.blob_size(blob)
+    if size < 0 || size.to_u64() > max_bytes {
+        s.config_write_blocked = true
+        return .None
+    }
+    let bytes = Vec.filled<u8>(size.to_u64(), 0)
+    if size != 0 { sql_check(StoreSys.blob_read(blob, mut bytes, size, 0))? }
+    match try std.text.from_utf8(bytes) {
+        .Ok(raw) => .Some(move raw),
+        .Err(_) => {
+            s.config_write_blocked = true
+            .None
+        },
+    }
+}
+
+/// The caller parses raw JSON through parse_config before using it. Keep the
+/// exact bytes to detect changes made by another window while editing.
+pub fn Store.load_config(mut s: Store) -> Option<str> needs { StoreSys } fails { Error } {
+    sql_exec(s.db, "BEGIN")?
+    errdefer sql_rollback(s.db)
+    let raw = store_read_config(mut s, MAX_SERIALIZED_APP_CONFIG_BYTES)?
+    sql_exec(s.db, "COMMIT")?
+    raw
+}
+
+priv const MAX_BACKUP_BYTES: u64 = 1024 * 1024
+
+priv fn store_backup(db: u64, rejected: str) needs { StoreSys } fails { Error } {
+    sql_exec(db, """
+        DELETE FROM config WHERE key GLOB 'app.invalid.*' AND rowid NOT IN (
+            SELECT rowid FROM config WHERE key GLOB 'app.invalid.*' ORDER BY rowid DESC LIMIT 4
+        )
+        """)?
+    let value = "{\"reason\":\"Invalid settings\",\"value\":${std.json.encode(rejected)}}"
+    let stmt = sql_prepare(db, "INSERT INTO config (key, value) VALUES ('app.invalid.' || hex(randomblob(16)), ?1)")?
+    defer sql_finalize(move stmt)
+    sql_bind(stmt, 1, value)?
+    let _ = sql_next(stmt)?
+}
+
+@derive(Copy, std.Eq)
+priv enum ConfigWrite { IfCurrent, Recover }
+
+priv fn store_update(mut s: Store, expected: Option<str>, next: AppConfig, mode: ConfigWrite) -> str
+    needs { StoreSys } fails { Error } {
+    let blocked = Error { message: "Cannot overwrite oversized or non-text settings" }
+    if s.config_write_blocked { fail blocked }
+    let json = encode_config(next)?
+    store_begin(s.db)?
+    errdefer sql_rollback(s.db)
+    let current = store_read_config(mut s, MAX_SERIALIZED_APP_CONFIG_BYTES)?
+    if s.config_write_blocked { fail blocked }
+    if current != expected {
+        fail Error { message: "Settings changed in another window. Reopen Phantom before saving." }
+    }
+    if mode == .Recover && current is .Some(rejected) { store_backup(s.db, rejected)? }
+    let stmt = sql_prepare(s.db, """
+        INSERT INTO config (key, value) VALUES ('app', ?1)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        """)?
+    defer sql_finalize(move stmt)
+    sql_bind(stmt, 1, json)?
+    let _ = sql_next(stmt)?
+    sql_exec(s.db, "COMMIT")?
+    json
+}
+
+pub fn Store.save_config_if_current(mut s: Store, expected: Option<str>, next: AppConfig) -> str
+    needs { StoreSys } fails { Error } {
+    store_update(mut s, expected, next, .IfCurrent)?
+}
+
+pub fn Store.recover_config(mut s: Store, rejected: str, replacement: AppConfig) -> str
+    needs { StoreSys } fails { Error } {
+    // An oversized rejected record cannot be backed up under the recovery
+    // budget. Keep the original row intact and make this connection read-only
+    // for settings instead of recording just the number of bytes lost.
+    if rejected.len() > MAX_BACKUP_BYTES {
+        s.config_write_blocked = true
+        return rejected.clone()
+    }
+    store_update(mut s, .Some(rejected.clone()), replacement, .Recover)?
+}

@@ -1,0 +1,27 @@
+Package {
+    name: "phantom"
+    version: "0.1.2"
+    entry: "phantom.main"
+    toolchain: "0.0.29"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
+    ffi: Ffi {
+        symbols: [
+            "sqlite3_bind_int64", "sqlite3_bind_text", "sqlite3_blob_bytes", "sqlite3_blob_close",
+            "sqlite3_blob_open", "sqlite3_blob_read", "sqlite3_busy_timeout", "sqlite3_close_v2",
+            "sqlite3_column_bytes", "sqlite3_column_int64", "sqlite3_column_text", "sqlite3_column_type",
+            "sqlite3_db_readonly", "sqlite3_finalize", "sqlite3_limit", "sqlite3_open_v2",
+            "sqlite3_prepare_v2", "sqlite3_reset", "sqlite3_step", "acl_init", "acl_set_fd_np", "acl_free",
+            "proc_pidinfo", "getuid", "getpwuid_r", "geteuid", "memcpy", "strlen"
+        ]
+        common: Link { libs: ["sqlite3"] }
+    }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "vt", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "yaml", source: .Blood }
+        Dep { name: "image", source: .Blood }
+    ]
+}

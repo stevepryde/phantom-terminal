@@ -1,0 +1,204 @@
+namespace phantom
+
+@derive(Copy, Eq)
+pub struct Combo {
+    pub key: ui.KeyIn
+    pub mods: ui.Mods
+}
+
+priv fn named_key(s: str) -> Option<ui.KeyIn> {
+    match s {
+        "comma" => .Some(.Char { ch: ',' })
+        "period" | "dot" => .Some(.Char { ch: '.' })
+        "minus" => .Some(.Char { ch: '-' })
+        "equal" | "plus" => .Some(.Char { ch: '=' })
+        "slash" => .Some(.Char { ch: '/' })
+        "backslash" => .Some(.Char { ch: '\\' })
+        "semicolon" => .Some(.Char { ch: ';' })
+        "space" => .Some(.Space)
+        "enter" | "return" => .Some(.Enter)
+        "escape" | "esc" => .Some(.Escape)
+        "tab" => .Some(.Tab)
+        "backspace" => .Some(.Backspace)
+        "home" => .Some(.Home)
+        "end" => .Some(.End)
+        "pageup" => .Some(.PageUp)
+        "pagedown" => .Some(.PageDown)
+        "insert" => .Some(.Insert)
+        "delete" => .Some(.Delete)
+        "up" => .Some(.Up)
+        "down" => .Some(.Down)
+        "left" => .Some(.Left)
+        "right" => .Some(.Right)
+        _ => {
+            if !s.is_empty() && std.text.char_start_before(s, s.len()) == 0 {
+                return .Some(.Char { ch: std.text.scalar_at(s, 0) })
+            }
+            if s.starts_with("f") {
+                let n = std.num.parse_u64(s[1..s.len()]) ?? 0
+                if n >= 1 && n <= 12 { return .Some(.F { n: n.to_u8() }) }
+            }
+            .None
+        }
+    }
+}
+
+// The host normalizes the platform's accelerator to cmd, including Ctrl on Linux.
+pub fn parse_combo(keys: str) -> Option<Combo> {
+    let mods = ui.Mods {}
+    let key: Option<ui.KeyIn> = .None
+    for part in keys.split("+") {
+        let token = std.text.ascii_lower_str(part.trim())
+        match token {
+            "cmdorctrl" | "cmd" | "command" | "super" | "meta" => mods.cmd = true
+            "ctrl" | "control" => {
+                if std.os.target() is .MacOs { mods.ctrl = true } else { mods.cmd = true }
+            }
+            "shift" => mods.shift = true
+            "alt" | "option" => mods.opt = true
+            _ => {
+                if key.is_some() { return .None }
+                key = named_key(token)
+                if key.is_none() { return .None }
+            }
+        }
+    }
+    let .Some(k) = key else { return .None }
+    if (k is .Char | .Space) && !mods.cmd && !mods.ctrl && !mods.opt { return .None }
+    .Some(Combo { key: k, mods })
+}
+
+pub fn action_label(id: str) -> str {
+    match id {
+        "tab.new" => "New Tab"
+        "tab.close" => "Close Tab"
+        "tab.rename" => "Rename Tab"
+        "settings.toggle" => "Settings"
+        "palette.toggle" => "Command Palette"
+        _ => ""
+    }
+}
+
+pub fn platform_keys(keys: str) -> str {
+    keys.replace("CmdOrCtrl", if std.os.target() is .MacOs { "Cmd" } else { "Ctrl" })
+}
+
+@derive(Copy, Eq)
+pub enum Shortcut {
+    Configured(KeybindingAction)
+    Switch(u64)
+    Find
+    Fullscreen
+    PageUp
+    PageDown
+    Copy
+    Paste
+}
+
+@derive(Copy)
+priv struct Binding {
+    action: Shortcut
+    combo: Combo
+}
+
+pub struct Shortcuts {
+    priv entries: Vec<Binding> = []
+}
+
+fn reserved() -> Vec<(Shortcut, str, str)> {
+    let mac = std.os.target() is .MacOs
+    [
+        (.Find, "Find in Scrollback", platform_keys("CmdOrCtrl+F")),
+        (.Fullscreen, "Toggle Fullscreen", "F11"),
+        (.PageUp, "Scroll Page Up", "Shift+PageUp"),
+        (.PageDown, "Scroll Page Down", "Shift+PageDown"),
+        (.Copy, "Copy", if mac { "Cmd+C" } else { "Ctrl+Shift+C" }),
+        (.Paste, "Paste", if mac { "Cmd+V" } else { "Ctrl+Shift+V" }),
+    ]
+}
+
+// These chords are handled before Blood sends a key event to the app.
+fn host_shortcut(combo: Combo) -> bool {
+    let .Char { ch } = combo.key else { return false }
+    let m = combo.mods
+    if !m.cmd { return false }
+    if std.os.target() is .Linux {
+        return (ch == 'q' && !m.ctrl) || (ch == 'f' && m.ctrl)
+    }
+    if m.opt { return false }
+    return (ch == 'q' && !m.ctrl && !m.shift) || (ch == 'w' && m.shift && !m.ctrl) ||
+           (ch == 'f' && m.ctrl && !m.shift)
+}
+
+pub fn builtin_shortcuts() -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = []
+    for (_, label, keys) in move reserved() { all.push((move label, move keys)) }
+    all.push(("Switch to Tabs 1–9", platform_keys("CmdOrCtrl+1–9")))
+    all.push(("Quit Phantom", platform_keys("CmdOrCtrl+Q")))
+    if std.os.target() is .MacOs { all.push(("Close Window", "Cmd+Shift+W")) }
+    all
+}
+
+priv fn Shortcuts.bind(mut s: Shortcuts, keys: str, action: Shortcut) {
+    if parse_combo(keys) is .Some(combo) {
+        s.entries.push(Binding { action, combo })
+    }
+}
+
+pub fn Shortcuts.new(bindings: [Keybinding]) -> Shortcuts {
+    let s = Shortcuts {}
+    for (action, _, keys) in reserved() { s.bind(keys, action) }
+    for i in 1..=9 { s.bind("CmdOrCtrl+$i", .Switch(i - 1)) }
+    for item in bindings {
+        if keybinding_action(item.action) is .Some(action) { s.bind(item.keys, .Configured(action)) }
+    }
+    s
+}
+
+pub fn Shortcuts.lookup(s: Shortcuts, key: ui.KeyIn, mods: ui.Mods) -> Option<Shortcut> {
+    let k = key
+    if key is .Char { ch } {
+        if ch >= 'A' && ch <= 'Z' { k = .Char { ch: ch + 32 } }
+    }
+    for entry in s.entries {
+        if entry.combo.key == k && entry.combo.mods == mods { return .Some(entry.action) }
+    }
+    .None
+}
+
+pub fn terminal_mods(m: ui.Mods) -> vt.KeyMods {
+    let mac = std.os.target() is .MacOs
+    vt.KeyMods {
+        shift: m.shift
+        alt: m.opt
+        ctrl: if mac { m.ctrl } else { m.cmd }
+        super_key: if mac { m.cmd } else { m.ctrl }
+    }
+}
+
+pub fn encode_key(t: vt.Terminal, key: ui.KeyIn, mods: ui.Mods, action: vt.KeyAction) -> std.bytes.Bytes {
+    let mapped: vt.Key = match key {
+        .Char { ch } => .Char(ch)
+        .Space => .Char(32)
+        .Tab => .Tab
+        .Enter => .Enter
+        .Escape => .Escape
+        .Backspace => .Backspace
+        .Insert => .Insert
+        .Delete => .Delete
+        .Home => .Home
+        .End => .End
+        .PageUp => .PageUp
+        .PageDown => .PageDown
+        .Left => .Left
+        .Right => .Right
+        .Up => .Up
+        .Down => .Down
+        .F { n } => .F(n)
+        .Hotkey { .. } => return std.bytes.Bytes.new()
+    }
+    let m = terminal_mods(mods)
+    // Unhandled application shortcuts must not type into the active process.
+    if m.super_key { return std.bytes.Bytes.new() }
+    t.encode_key(vt.KeyEvent { key: mapped, mods: m, action }, .Both)
+}

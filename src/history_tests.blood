@@ -1,0 +1,43 @@
+namespace phantom
+
+test "directory selection merges recent and frequent paths and sorts them for display" {
+    let ctx = ContextActionsConfig {}
+    for name in ["Bravo", "alpha", "foxtrot", "Écho"] {
+        for i in 0..3 { record_directory_visit(mut ctx, "/$name", i)? }
+    }
+    record_directory_visit(mut ctx, "/excluded", 5)?
+    for name in ["Delta", "charlie", "Golf", "Zulu", "echo"] {
+        record_directory_visit(mut ctx, "/$name", 12)?
+    }
+    // This path is in both top fives and the earlier visits must still count.
+    for i in 0..4 { record_directory_visit(mut ctx, "/Zulu", 10)? }
+    let paths: Vec<str> = []
+    for item in selected_directories(ctx) { paths.push(item.path.clone()) }
+    assert paths == ["/alpha", "/Bravo", "/charlie", "/Delta", "/echo", "/foxtrot", "/Golf", "/Zulu", "/Écho"]
+}
+
+test "directory visits saturate and the stalest least-used entry is evicted deterministically" {
+    let ctx = ContextActionsConfig {}
+    ctx.directory_history.push(DirectoryHistoryEntry {
+        path: "/z", visit_count: std.u64.MAX, last_visited: 9
+    })
+    record_directory_visit(mut ctx, "/z", 5)?
+    assert ctx.directory_history[0].visit_count == std.u64.MAX
+    assert ctx.directory_history[0].last_visited == 9
+    record_directory_visit(mut ctx, "/b", 9)?
+    record_directory_visit(mut ctx, "/a", 9)?
+    for i in 0..254 { record_directory_visit(mut ctx, "/projects/$i", 10 + i)? }
+    assert ctx.directory_history.len() == 256
+    assert !ctx.directory_history.any { e => e.path == "/b" }
+    assert ctx.directory_history.any { e => e.path == "/a" }
+    assert ctx.directory_history.any { e => e.path == "/z" }
+}
+
+test "invalid visits and corrupt directory history fail before navigation" {
+    let ctx = ContextActionsConfig {}
+    assert (try record_directory_visit(mut ctx, "project", 1)).is_err()
+    assert (try record_directory_visit(mut ctx, "/a\n/b", 2)).is_err()
+    assert ctx.directory_history.is_empty()
+    assert (try parse_config(r#"{"context_actions":{"directory_history":[{"path":"/a","visit_count":0,"last_visited":1}]}}"#)).is_err()
+    assert (try parse_config(r#"{"context_actions":{"directory_history":[{"path":"/a","visit_count":2,"last_visited":1},{"path":"/a","visit_count":1,"last_visited":2}]}}"#)).is_err()
+}

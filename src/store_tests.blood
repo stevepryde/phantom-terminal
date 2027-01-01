@@ -1,0 +1,321 @@
+namespace phantom
+
+priv fn store_fixture() -> std.r#test.TempDir needs { std.sys.Fs, std.sys.FsSys } fails { std.sys.IoError } {
+    let root = std.sys.cwd()?
+    std.sys.Fs.make_dir_all("$root/target")?
+    std.r#test.TempDir.new_in("$root/target", "session")?
+}
+
+test "sqlite rejects text with embedded NUL and invalid UTF-8" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, StoreSys } {
+        let temp = store_fixture()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("fixture.db")?
+        std.sys.Fs.write(path, [])?
+        let db = sql_open(path)?
+        defer sql_close(db)
+        let stmt = sql_prepare(db, "SELECT CAST(X'612F00FF' AS TEXT), CAST(X'F0' AS TEXT), '正常'")?
+        defer sql_finalize(move stmt)
+        assert sql_next(stmt)?
+        assert (try sql_text(stmt, 0, 128)).is_err()
+        assert (try sql_text(stmt, 1, 128)).is_err()
+        assert sql_text(stmt, 2, 128)? == "正常"
+    }
+}
+
+priv fn store_rejected(path: str) -> bool needs { std.os.Libc, StoreSys } {
+    match try open_store_at(path, true) {
+        .Err(_) => true,
+        .Ok(s) => {
+            Store.close(move s)
+            false
+        },
+    }
+}
+
+test "normal owner excludes other normal launches and releases on close" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, StoreSys } {
+        let temp = store_fixture()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("private/store")?
+        {
+            let owner = open_store_at(path, true)?
+            defer Store.close(move owner)
+            owner.save_tabs([TabRecord { title: "first", cwd: "/work" }])?
+            assert sql_scalar(owner.db, "PRAGMA secure_delete")? == 1
+            assert store_rejected(path)
+            let ephemeral = open_store_at(path, false)?
+            defer Store.close(move ephemeral)
+            assert ephemeral.load_tabs()?.is_empty()
+            ephemeral.save_tabs([TabRecord { title: "other", cwd: "/other" }])?
+            ephemeral.clear_tabs()?
+            assert store_rejected(path)
+        }
+        let next = open_store_at(path, true)?
+        defer Store.close(move next)
+        let tabs = next.load_tabs()?
+        assert tabs.len() == 1
+        assert tabs[0].title == "first" && tabs[0].cwd == "/work" && tabs[0].is_active
+    }
+}
+
+test "save keeps cwd by stable id and only the first active tab" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, StoreSys } {
+        let temp = store_fixture()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let s = open_store_at(temp.join("store")?, true)?
+        defer Store.close(move s)
+        s.save_tabs([TabRecord { id: "shell", title: "old", cwd: "/project" }])?
+        s.save_tabs([
+            TabRecord { title: "new", cwd: "/tmp", shell_profile_id: "fish" },
+            TabRecord { id: " shell ", title: "前の 'shell'", is_active: true },
+            TabRecord { id: "shell", title: "duplicate", is_active: true },
+        ])?
+        s.save_tabs([])?
+        let tabs = s.load_tabs()?
+        assert tabs.len() == 3
+        assert tabs[0].shell_profile_id == "fish" && !tabs[0].is_active
+        assert tabs[1].title == "前の 'shell'" && tabs[1].cwd == "/project" && tabs[1].is_active
+        assert tabs[2].id == "" && tabs[2].cwd == "" && !tabs[2].is_active
+        s.clear_tabs()?
+        assert s.load_tabs()?.is_empty()
+    }
+}
+
+test "settings writes reject stale snapshots and invalid profiles" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, StoreSys } {
+        let temp = store_fixture()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("store")?
+        let owner = open_store_at(path, true)?
+        defer Store.close(move owner)
+        let other = open_store_at(path, false)?
+        defer Store.close(move other)
+        let original = owner.save_config_if_current(.None, default_config())?
+        assert (try other.save_config_if_current(.None, AppConfig { font_size: 24 })).is_err()
+        let latest = other.save_config_if_current(.Some(original.clone()), AppConfig { font_size: 17 })?
+        assert (try owner.save_config_if_current(.Some(original.clone()), AppConfig { font_size: 19 })).is_err()
+        assert (try owner.recover_config(original, default_config())).is_err()
+        assert (try owner.save_config_if_current(.Some(latest), AppConfig { shell_profiles: [] })).is_err()
+        let raw = owner.load_config()? ?? ""
+        assert parse_config(raw)?.font_size == 17
+        assert sql_scalar(owner.db, "SELECT count(*) FROM config WHERE key GLOB 'app.invalid.*'")? == 0
+    }
+}
+
+test "oversized and non-text settings leave the original intact and block later writes" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, StoreSys } {
+        let temp = store_fixture()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let s = open_store_at(temp.join("store")?, true)?
+        defer Store.close(move s)
+        sql_exec(s.db, "INSERT INTO config(key, value) VALUES ('app', CAST(zeroblob(8388608) AS TEXT))")?
+        assert store_read_config(mut s, 1024)?.is_none()
+        assert (try s.save_config_if_current(.None, default_config())).is_err()
+        assert sql_scalar(s.db, "SELECT length(CAST(value AS BLOB)) FROM config WHERE key='app'")? == 8388608
+        sql_exec(s.db, "UPDATE config SET value='{}' WHERE key='app'")?
+        assert s.load_config()? == .Some("{}")
+        assert (try s.save_config_if_current(.Some("{}"), default_config())).is_err()
+        let other = open_store_at(temp.join("store")?, false)?
+        defer Store.close(move other)
+        sql_exec(s.db, "UPDATE config SET value=x'01' WHERE key='app'")?
+        assert (try other.save_config_if_current(.None, default_config())).is_err()
+        assert other.load_config()?.is_none()
+        assert sql_scalar(other.db, "SELECT count(*) FROM config WHERE value=x'01'")? == 1
+    }
+}
+
+test "explicit recovery backs up invalid settings and retains the five newest" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, StoreSys } {
+        let temp = store_fixture()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let s = open_store_at(temp.join("store")?, true)?
+        defer Store.close(move s)
+        for i in 0..7 {
+            sql_exec(s.db, "INSERT OR REPLACE INTO config(key, value) VALUES ('app', 'broken $i')")?
+            let rejected = s.load_config()? ?? ""
+            let _ = s.recover_config(rejected, default_config())?
+        }
+        assert sql_scalar(s.db, "SELECT count(*) FROM config WHERE key GLOB 'app.invalid.*'")? == 5
+        assert sql_scalar(s.db, "SELECT count(*) FROM config WHERE value LIKE '%broken 0%'")? == 0
+        assert sql_scalar(s.db, "SELECT count(*) FROM config WHERE value LIKE '%broken 6%'")? == 1
+        let raw = s.load_config()? ?? ""
+        assert parse_config(raw)?.restore_on_launch
+    }
+}
+
+test "legacy tabs migrate in place and a failed replacement rolls back the deletion" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, StoreSys } {
+        let temp = store_fixture()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("phantom.db")?
+        std.sys.Fs.write(path, [])?
+        {
+            let db = sql_open(path)?
+            defer sql_close(db)
+            sql_exec(db, """
+                CREATE TABLE tabs (
+                    id INTEGER PRIMARY KEY, title TEXT NOT NULL CHECK(title != 'blocked'),
+                    cwd TEXT NOT NULL, sort_order INTEGER NOT NULL, is_active INTEGER NOT NULL DEFAULT 0
+                )
+                """)?
+            sql_exec(db, "INSERT INTO tabs VALUES (1, 'original', '/work', 0, 1)")?
+        }
+        let s = open_store_at(temp.path(), true)?
+        defer Store.close(move s)
+        let legacy = s.load_tabs()?
+        assert legacy.len() == 1 && legacy[0].cwd == "/work" && legacy[0].shell_profile_id == ""
+        assert (try s.save_tabs([TabRecord { title: "first" }, TabRecord { title: "blocked" }])).is_err()
+        let retained = s.load_tabs()?
+        assert retained.len() == 1 && retained[0].title == "original"
+        s.save_tabs([TabRecord { id: "new", title: "after", shell_profile_id: "zsh" }])?
+        assert s.load_tabs()?[0].shell_profile_id == "zsh"
+    }
+}
+
+test "newer databases keep their schema and journal mode" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, StoreSys } {
+        let temp = store_fixture()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        for journal in ["delete", "wal"] {
+            let dir = temp.join(journal)?
+            std.sys.Fs.make_dir_all(dir)?
+            let path = "$dir/phantom.db"
+            std.sys.Fs.write(path, [])?
+            let db = sql_open(path)?
+            defer sql_close(db)
+            sql_exec(db, "PRAGMA journal_mode=$journal")?
+            sql_exec(db, "PRAGMA user_version=2")?
+            sql_exec(db, "CREATE TABLE config(key TEXT PRIMARY KEY, value TEXT NOT NULL)")?
+            assert store_rejected(dir)
+            assert sql_scalar(db, "SELECT count(*) FROM sqlite_master WHERE name='tabs'")? == 0
+            assert sql_scalar(db, "SELECT count(*) FROM pragma_journal_mode WHERE journal_mode='$journal'")? == 1
+        }
+    }
+}
+
+test "session open refuses redirects and never follows a sidecar or lock" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, StoreSys } {
+        let temp = store_fixture()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("store")?
+        let elsewhere = temp.join("other")?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all(elsewhere)?
+        let link = temp.join("link")?
+        std.os.symlink(elsewhere, link)?
+        assert store_rejected(link)
+        assert store_rejected("$link/store")
+        assert std.sys.Fs.list(elsewhere)?.is_empty()
+        let outside = temp.join("outside")?
+        std.sys.write_text(outside, "unrelated")?
+        for name in ["remembered-tabs.lock", "phantom.db", "phantom.db-wal", "phantom.db-shm", "phantom.db-journal"] {
+            let path = "$dir/$name"
+            std.os.symlink(outside, path)?
+            assert store_rejected(dir)
+            std.sys.Fs.remove(path)?
+        }
+        assert std.sys.Fs.read_text(outside)? == "unrelated"
+        let s = open_store_at(dir, true)?
+        Store.close(move s)
+    }
+}
+
+priv fn store_fixture_chmod(path: str, mode: u32) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open_bytes(path, std.os.O_RDONLY | std.os.o_nofollow(), 0)?
+    defer std.os.close_quiet(move fd)
+    std.os.fchmod(fd.borrow().raw_fd(), mode)?
+}
+
+test "launch tightens the legacy database and lock and creates owner-only WAL files" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, StoreSys } {
+        let temp = store_fixture()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let dir = if std.os.target() is .MacOs {
+            "$home/Library/Application Support/com.phantom.terminal"
+        } else {
+            "$home/data/terminal"
+        }
+        std.sys.Fs.make_dir_all(dir)?
+        store_fixture_chmod(dir, 0o1777)?
+        for name in ["remembered-tabs.lock", "phantom.db", "phantom.db-shm", "phantom.db-wal"] {
+            let path = "$dir/$name"
+            std.sys.Fs.write(path, [])?
+            store_fixture_chmod(path, 0o1666)?
+        }
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("XDG_DATA_HOME", "$home/data")
+            let s = Store.open(true)?
+            defer Store.close(move s)
+            s.save_tabs([TabRecord { title: "private" }])?
+            assert (std.sys.Fs.lstat(dir)?.mode & 0o7777) == 0o700
+            for name in ["remembered-tabs.lock", "phantom.db", "phantom.db-shm", "phantom.db-wal"] {
+                assert (std.sys.Fs.lstat("$dir/$name")?.mode & 0o7777) == 0o600
+            }
+        }
+    }
+}
+
+test "unsafe ancestors and hard-linked files fail before changing the target" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, StoreSys } {
+        let temp = store_fixture()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let parent = temp.join("unsafe")?
+        std.sys.Fs.make_dir_all(parent)?
+        store_fixture_chmod(parent, 0o777)?
+        assert store_rejected("$parent/store")
+        assert std.sys.Fs.list(parent)?.is_empty()
+        let unrelated = temp.join("unrelated")?
+        std.sys.write_text(unrelated, "outside")?
+        store_fixture_chmod(unrelated, 0o644)?
+        let db = temp.join("phantom.db")?
+        std.os.link_bytes(unrelated, db)?
+        assert store_rejected(temp.path())
+        assert (std.sys.Fs.stat(unrelated)?.mode & 0o7777) == 0o644
+        assert std.sys.Fs.read_text(unrelated)? == "outside"
+    }
+}
+
+test "oversized or malformed tabs are rejected before replacing remembered data" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, StoreSys } {
+        let temp = store_fixture()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let s = open_store_at(temp.path(), true)?
+        defer Store.close(move s)
+        let tabs = Vec.filled<TabRecord>(128, TabRecord { title: "ok" })
+        s.save_tabs(tabs)?
+        tabs.push(TabRecord {})
+        assert (try s.save_tabs(tabs)).is_err()
+        assert (try s.save_tabs([TabRecord { title: std.text.repeat("界", 86) }])).is_err()
+        assert (try s.save_tabs([TabRecord { cwd: "/project\x00/other" }])).is_err()
+        assert s.load_tabs()?.len() == 128
+        sql_exec(s.db, "UPDATE tabs SET title=CAST(zeroblob(65536) AS TEXT) WHERE id=1")?
+        assert (try s.load_tabs()).is_err()
+    }
+}
+
+test "unsupported legacy task approvals keep user settings and the rejected source for recovery" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, DirectorySys, StoreSys } {
+        let temp = store_fixture()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let store = open_store_at(temp.join("session")?, true)?
+        defer Store.close(move store)
+        let legacy = r#"{"font_size":21,"shell_profiles":[{"id":"dev","name":"Dev","command":"/bin/bash"}],"default_shell_profile_id":"dev","trusted_projects":[{"name":"Dev","root":"/work","manifest_source":"version: 1\nname: Dev\ntabs:\n  - id: run\n    title: Run\n    run:\n      program: x=y\n","tasks":[{"id":"run","title":"Run","cwd":"/work","source_cwd":".","run":{"program":"x=y"}}]}]}"#
+        let stmt = sql_prepare(store.db, "INSERT INTO config(key, value) VALUES ('app', ?1)")?
+        defer sql_finalize(move stmt)
+        sql_bind(stmt, 1, legacy)?
+        let _ = sql_next(stmt)?
+        let d = load_settings(mut store, true)?
+        assert d.config.trusted_projects.is_empty()
+        let saved = parse_config(store.load_config()? ?? "")?
+        assert saved.font_size == 21 && saved.shell_profiles[0].command == "/bin/bash"
+        assert sql_scalar(store.db, "SELECT count(*) FROM config WHERE key GLOB 'app.invalid.*' AND value LIKE '%x=y%'")? == 1
+        sql_exec(store.db, "UPDATE config SET value=CAST(zeroblob(1100000) AS TEXT) WHERE key='app'")?
+        let fallback = load_settings(mut store, true)?
+        fallback.persist_config(mut store)?
+        assert (try store.save_config_if_current(fallback.stored, fallback.config)).is_err()
+        assert sql_scalar(store.db, "SELECT length(CAST(value AS BLOB)) FROM config WHERE key='app'")? == 1100000
+    }
+}

@@ -1,0 +1,200 @@
+namespace phantom
+
+// A task and its next shell share scrollback, never pending input, device
+// replies, pointer capture, or a half-parsed escape sequence.
+fn Runtime.resume_shell(mut r: Runtime, mut d: Desk, sh: ui.Window, i: u64)
+    needs { std.os.Libc, DirectorySys, std.sys.Env, std.sys.Fs, pty.PtySys, ui.WindowHost } fails { Error } {
+    let request = NewTabRequest.Shell {
+        profile_id: d.tabs[i].record.shell_profile_id.clone(), cwd: d.tabs[i].record.cwd.clone()
+    }
+    let launched = spawn_shell(d.config, request, win_size(d.size()))?
+    let Launched { child, cwd, .. } = move launched
+    let fd = nonblocking(child) catch {
+        Error { message } => {
+            retire(r.retiring, move child)
+            fail Error { message }
+        }
+    }
+    if d.active == i {
+        if d.overlay is .Paste { d.dismiss() }
+        if d.overlay is .None { d.reset_input() }
+    }
+    d.tabs[i].unwatch()
+    let old = std.mem.replace(mut r.children[i], .Some(move child))
+    let task = d.tabs[i].return_to_shell
+    if move old is .Some(previous) { retire(r.retiring, move previous) }
+    d.tabs[i].record.cwd = move cwd
+    d.tabs[i].problem = ""
+    d.tabs[i].wake = sh.watch_fd(fd, READABLE)
+    d.tabs[i].fd = fd
+    d.tabs[i].readable = true
+    d.tabs[i].return_to_shell = false
+    d.tabs[i].out = Outbox {}
+    d.tabs[i].gesture = .None
+    d.tabs[i].commands = Commands {}
+    if !task {
+        d.mark_tabs()
+        d.invalidate_context()
+        d.wake_cursor()
+        return
+    }
+    // DECSTR does not reset Kitty keyboard reporting or discard queued
+    // events. The next program has negotiated neither of those protocols.
+    d.tabs[i].term.parser.reset()
+    d.tabs[i].term.primary.kitty.reset()
+    d.tabs[i].term.alt.kitty.reset()
+    d.tabs[i].term.sink = vt.TermSink.new()
+    d.tabs[i].term.feed_str("\x1b[?1049l\x1b[!p\x1b[0m\x1b[?25h\r\n")
+    d.tabs[i].term.modes = vt.Modes.default()
+    d.tabs[i].term.palette.reset_all()
+    d.tabs[i].sync_until = 0
+    d.tabs[i].dirty = true
+    d.changed = true
+}
+
+priv fn service_tab(mut pump: Pump, mut child: pty.Pty, mut t: Tab, limit: u64, now: u64)
+    -> Received needs { pty.PtySys, std.os.Libc, ui.WindowHost } fails { Error } {
+    let received = Received {}
+    if t.readable || t.wake.is_none() {
+        received = pump.receive(mut child, mut t.term, mut t.out, limit)?
+        t.readable = received.bytes >= limit
+        if !received.eof && !t.readable && t.wake is .Some(watch) && !watch.rearm() { t.unwatch() }
+        if received.bytes > 0 {
+            t.dirty = true
+            if !t.find.query.is_empty() && t.find_due == 0 { t.find_due = now + 75_000_000 }
+            // Bound a DEC synchronized-output frame even if its writer fails
+            // to send the closing sequence.
+            if !t.term.modes.sync_output { t.sync_until = 0 }
+            else if t.sync_until == 0 { t.sync_until = now + 150_000_000 }
+        }
+    }
+    if !received.eof && t.out.pending() { t.out.flush(mut child)? }
+    received
+}
+
+priv fn poll_child(mut pump: Pump, mut slot: Option<pty.Pty>, mut t: Tab, limit: u64, now: u64)
+    -> Received needs { pty.PtySys, std.os.Libc, ui.WindowHost } fails { Error } {
+    let .Some(child) = move slot else { slot = .None; return Received {} }
+    let result = try service_tab(mut pump, mut child, mut t, limit, now)
+    slot = .Some(move child)
+    result?
+}
+
+priv fn search_progress(mut t: Tab, now: u64) -> bool {
+    if t.find.pending {
+        t.find.step(t.term)
+    } else if t.find_due != 0 && now >= t.find_due {
+        t.find_due = 0
+        t.find.refresh(t.term)
+    } else { return false }
+    if t.find.pending { return false }
+    t.find.reveal(mut t.term)
+    t.dirty = true
+    true
+}
+
+fn Runtime.pump_tabs(mut r: Runtime, mut d: Desk, sh: ui.Window, now: u64)
+    needs { std.os.Libc, DirectorySys, std.sys.Env, std.sys.Fs, pty.PtySys, ui.WindowHost } {
+    let finished: Vec<u64> = []
+    let count = d.tabs.len()
+    for n in 0..count {
+        let i = (d.active + n) % count
+        let limit: u64 = if n == 0 { 131_072 } else { 32_768 }
+        let got = poll_child(mut r.pump, mut r.children[i], mut d.tabs[i], limit, now) catch {
+            Error { message } => {
+                d.notify(message)
+                Received { eof: true }
+            }
+        }
+        if got.bell {
+            if n == 0 { d.ring_until = now + 130_000_000 }
+            else { d.tabs[i].attention = true }
+            d.changed = true
+        }
+        if got.overflow { d.notify("The terminal exceeded its reply limit.") }
+        if n == 0 && d.tabs[i].dirty && now >= d.tabs[i].output_due() { d.changed = true }
+        if got.eof { finished.push(d.tabs[i].id) }
+    }
+    for id in finished {
+        let .Some(i) = d.index(id) else { continue }
+        if d.tabs[i].return_to_shell {
+            r.resume_shell(mut d, sh, i) catch {
+                Error { message } => {
+                    d.tabs[i].unwatch()
+                    if move std.mem.take(mut r.children[i]) is .Some(old) { retire(r.retiring, move old) }
+                    d.tabs[i].fd = -1
+                    d.tabs[i].readable = false
+                    d.tabs[i].problem = "Task finished. $message"
+                    if i == d.active { d.invalidate_context() }
+                    d.changed = true
+                }
+            }
+        } else {
+            r.close_tab(mut d, i)
+        }
+    }
+    if !d.exiting && d.overlay is .Find && search_progress(mut d.tabs[d.active], now) { d.changed = true }
+}
+
+priv fn until(now: u64, due: u64, limit: u64) -> u64 {
+    if due == 0 { return limit }
+    std.num.min(limit, (due.saturating_sub(now) + 999_999) / 1_000_000)
+}
+
+fn Desk.wait_ms(d: Desk, now: u64) -> u64 {
+    if d.exiting || d.changed { return 0 }
+    let wait: u64 = if d.context.pending { 25 } else { 750 }
+    for t in d.tabs {
+        if !t.problem.is_empty() { continue }
+        if t.readable { return 0 }
+        if t.wake.is_none() { wait = std.num.min(wait, 16) }
+        if t.out.pending() { wait = std.num.min(wait, 4) }
+    }
+    let t = d.tabs[d.active]
+    if t.find.pending { return 0 }
+    if t.dirty { wait = until(now, t.output_due(), wait) }
+    if d.config.cursor_blink && d.focused && d.overlay is .None { wait = until(now, d.blink_at, wait) }
+    for deadline in [t.find_due, d.notice_until, d.ring_until, d.tabs_due, d.config_due, d.cwd_due, d.resize_due, d.window_due] {
+        wait = until(now, deadline, wait)
+    }
+    wait
+}
+
+fn Runtime.timers(mut r: Runtime, mut d: Desk, now: u64)
+    needs { std.sys.Process, std.os.Libc, DirectorySys, std.sys.Clock, StoreSys, pty.PtySys } {
+    if d.window_due != 0 && now >= d.window_due { d.remember_size() }
+    if now >= d.cwd_due {
+        r.poll_editors(mut d)
+        for i in 0..d.tabs.len() { r.cwd(mut d, i) }
+        d.cwd_due = now + 750_000_000
+    }
+    if d.resize_due != 0 && now >= d.resize_due {
+        d.resize_due = 0
+        r.resize(mut d) catch { Error { message } => d.notify(message) }
+    }
+    if d.config.cursor_blink && d.focused && d.overlay is .None && now >= d.blink_at {
+        d.cursor_on = !d.cursor_on
+        d.blink_at = now + 540_000_000
+        if d.tabs[d.active].term.cursor().visible { d.changed = true }
+    }
+    if d.ring_until != 0 && now >= d.ring_until {
+        d.ring_until = 0
+        d.changed = true
+    }
+    if d.notice_until != 0 && now >= d.notice_until {
+        d.notice_until = 0
+        d.notice = ""
+        d.changed = true
+    }
+    if d.tabs_due != 0 && now >= d.tabs_due {
+        d.persist_tabs(r.store) catch {
+            Error { message } => {
+                d.tabs_due = now + 5_000_000_000
+                d.notify(message)
+            }
+        }
+    }
+    if d.config_due != 0 && now >= d.config_due {
+        d.persist_config(mut r.store) catch { Error { message } => d.notify(message) }
+    }
+}

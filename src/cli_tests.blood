@@ -1,0 +1,75 @@
+namespace phantom
+
+priv fn cli_fixture() -> std.r#test.TempDir needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("target")?
+    std.r#test.TempDir.new_in(std.sys.Fs.resolve("target")?, "phantom-cli")?
+}
+
+test "desktop arguments keep session restoration unless an explicit cwd wins" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        assert dispatch([]) is .Gui(Launch { cwd: .None, remember_tabs: true })
+        assert dispatch(["--cwd", "missing", "--normal"]) is .Gui(Launch { remember_tabs: true, .. })
+        assert dispatch(["--cwd", "--other", "--cwd="]) is .Gui(Launch { cwd: .None, .. })
+        assert dispatch(["."]) is .Gui(Launch { remember_tabs: true, .. })
+        assert dispatch(["--cwd", "target/no-such-phantom-project"]) is .Exit(1)
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("phantom: invalid --cwd")
+    }
+}
+
+test "file URLs, regular paths and symlinked files open the requested directory without restoring tabs" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let temp = cli_fixture()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let work = temp.join("a + b")?
+        std.sys.Fs.create_dir(work)?
+        let file = temp.join("a + b/note")?
+        std.sys.write_text(file, "some text")?
+        let link = temp.join("linked-file")?
+        std.sys.Fs.symlink(file, link)?
+        let url = "file://localhost${temp.path()}/a%20+%20b"
+        assert dispatch(["--cwd", "", "--cwd=$url"]) is .Gui(Launch { cwd: .Some(dir), remember_tabs: false }) && dir == work
+        assert dispatch(["--cwd", file]) is .Gui(Launch { cwd: .Some(dir), .. }) && dir == work
+        assert dispatch(["--cwd", link]) is .Gui(Launch { cwd: .Some(dir), .. }) && dir == temp.path()
+        assert dispatch(["--cwd=file://${temp.path()}/%00"]) is .Exit(1)
+    }
+}
+
+test "help and invalid command shapes exit before GUI launch" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        assert dispatch(["-h"]) is .Exit(0)
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("phantom context validate")
+        assert dispatch(["help", "extra"]) is .Exit(2)
+        assert dispatch(["context"]) is .Exit(2)
+        assert dispatch(["context", "validate", ".", "."]) is .Exit(2)
+        assert dispatch(["skill", "remove"]) is .Exit(2)
+        assert dispatch(["skill", "install", "--target", "unknown"]) is .Exit(2)
+        assert dispatch(["skill", "install", "--force", "--force"]) is .Exit(2)
+        assert dispatch(["skill", "install", "--target=codex", "--target", "claude"]) is .Exit(2)
+        assert dispatch(["skill", "install", "--target"]) is .Exit(2)
+        assert dispatch(["skill", "install", "--target=claude"]) is .Exit(1)
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("CLAUDE_CONFIG_DIR")
+    }
+}
+
+test "context validation uses only the named directory and leaves the project untouched" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let temp = cli_fixture()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let manifest = temp.join(".phantom.yml")?
+        let service = temp.join("api")?
+        std.sys.Fs.create_dir(service)?
+        std.sys.Env.Test.set("HOME", root)
+        std.sys.write_text(manifest, "version: 1\nname: Example\ntabs:\n  - id: api\n    title: API\n    cwd: api\n    run:\n      program: cargo\n      args: [run]\n")?
+        assert dispatch(["context", "validate", root.clone()]) is .Exit(0)
+        assert std.sys.Stdio.Capture.stdout_text()? == "Valid .phantom.yml: Example (1 tab) at $manifest\n"
+        assert std.sys.Fs.list(root)?.len() == 2
+        assert dispatch(["context", "validate", service]) is .Exit(1)
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("does not contain .phantom.yml")
+        std.sys.write_text(manifest, "version: 1\nname: Example\ntabs:\n  - id: api\n    title: API\n    cwd: ..\n")?
+        assert dispatch(["context", "validate", root.clone()]) is .Exit(1)
+        std.sys.write_text(manifest, "invalid: [")?
+        assert dispatch(["context", "validate", root]) is .Exit(1)
+    }
+}

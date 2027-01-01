@@ -1,0 +1,130 @@
+namespace phantom
+
+pub const INPUT_LIMIT: u64 = 1_048_576
+priv const REPLY_LIMIT: u64 = 65_536
+
+@derive(Copy, Eq)
+pub enum Source { User, Protocol }
+
+priv struct Packet {
+    data: std.bytes.Bytes
+    source: Source
+}
+
+/// Keep the remainder of a short write at the head of the same FIFO. A reply
+/// can still be admitted when a paste fills the user budget, but it cannot
+/// interleave with bracketed paste framing.
+pub struct Outbox {
+    priv queue: std.VecDeque<Packet> = std.VecDeque.new()
+    priv offset: u64 = 0
+    priv used: [u64; 2] = [0, 0]
+    priv count: [u64; 2] = [0, 0]
+}
+
+pub fn Outbox.pending(b: Outbox) -> bool { !b.queue.is_empty() }
+
+pub fn Outbox.send(mut b: Outbox, move data: std.bytes.Bytes, source: Source) -> bool {
+    if data.is_empty() { return true }
+    let i: u64 = if source is .User { 0 } else { 1 }
+    let limit: u64 = if source is .User { INPUT_LIMIT } else { REPLY_LIMIT }
+    let packets: u64 = if source is .User { 256 } else { 16 }
+    if b.count[i] >= packets || data.len() > limit - b.used[i] { return false }
+    b.used[i] += data.len()
+    b.count[i] += 1
+    b.queue.push_back(Packet { data: move data, source })
+    true
+}
+
+pub fn Outbox.flush(mut b: Outbox, mut child: pty.Pty) needs { pty.PtySys, std.os.Libc } fails { Error } {
+    let sent: u64 = 0
+    while sent < 65_536 {
+        let .Some(front) = b.queue.front() else { return }
+        let bytes = front.data.view_of()
+        let size = bytes.len()
+        let i: u64 = if front.source is .User { 0 } else { 1 }
+        let n = child.write_some(bytes[b.offset..]) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return
+            std.sys.IoError { .. } => fail Error { message: "The terminal stopped accepting input" }
+        }
+        if n == 0 { return }
+        sent += n
+        b.offset += n
+        if b.offset == size {
+            b.offset = 0
+            b.count[i] -= 1
+            b.used[i] -= size
+            let _ = b.queue.pop_front()
+        }
+    }
+}
+
+pub struct Pump {
+    priv buffer: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536)
+    priv events: Vec<vt.Event> = []
+}
+
+@derive(Copy)
+pub struct Received {
+    pub bytes: u64 = 0
+    pub bell: bool = false
+    pub overflow: bool = false
+    pub eof: bool = false
+}
+
+/// OSC 7, OSC 52, notifications, file transfers and title changes are not
+/// authorities for navigation, clipboard access, disk I/O or saved metadata.
+pub fn Pump.receive(mut p: Pump, mut child: pty.Pty, mut term: vt.Terminal, mut out: Outbox,
+                    limit: u64) -> Received needs { pty.PtySys, std.os.Libc } fails { Error } {
+    let r = Received {}
+    while r.bytes < limit {
+        p.buffer.clear()
+        let n = child.read_some(mut p.buffer) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => break
+            std.sys.IoError { .. } => fail Error { message: "Cannot read the terminal" }
+        }
+        if n == 0 {
+            r.eof = true
+            break
+        }
+        r.bytes += n
+        term.feed(p.buffer.view_of())
+        collect_events(mut term, mut out, mut p.events, mut r)
+    }
+    r
+}
+
+// VT can issue terminal replies from a resize even while the child is idle.
+fn collect_events(mut term: vt.Terminal, mut out: Outbox, mut events: Vec<vt.Event>, mut r: Received) {
+    term.drain_events(mut events)
+    for event in move std.mem.take(mut events) {
+        match move event {
+            .Reply(bytes) => if !out.send(move bytes, .Protocol) { r.overflow = true }
+            .Bell => r.bell = true
+            _ => {}
+        }
+    }
+}
+
+pub fn nonblocking(child: pty.Pty) -> i32 needs { std.os.Libc } fails { Error } {
+    let .Some(fd) = child.wait_handle().as_raw_fd() else {
+        fail Error { message: "The terminal requires a POSIX pseudo-terminal" }
+    }
+    std.os.fcntl_nonblocking(fd, true) ?? fail Error { message: "Cannot configure the terminal" }
+    fd
+}
+
+// A process may ignore HUP. Keep the bounded graceful shutdown and forced
+// reaping provided by pty.Pty.close off the native window thread.
+pub fn reap(ch: std.sync.Channel<pty.Pty>) needs { pty.PtySys, std.os.Libc } {
+    loop {
+        let child = ch.recv() ?? break
+        let _ = child.close()
+    }
+}
+
+pub fn retire(ch: std.sync.Sink<pty.Pty>, move child: pty.Pty) needs { pty.PtySys, std.os.Libc } {
+    match move ch.try_send(move child) {
+        .Ok(_) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => { let _ = item.close() }
+    }
+}

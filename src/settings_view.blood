@@ -1,0 +1,244 @@
+namespace phantom
+
+priv const SETTINGS_INK: u32 = 0xe8e8ed
+priv const SETTINGS_MUTED: u32 = 0xa5a6b1
+priv const SETTINGS_ACCENT: u32 = 0x61cdfb
+priv const SETTINGS_DANGER: u32 = 0xff9999
+
+priv fn settings_text(mut v: ui.View<SettingMsg>, size: f32, ink: u32, face: u8 = ui.FACE_REGULAR) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(ui.Color.from_rgb(ink, 1.0)) })
+}
+
+priv fn settings_line(mut v: ui.View<SettingMsg>, key: str) {
+    let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffff, 0.037)) })
+    v.rect(key, ui.Box { h: .Fixed { pt: 1.0 }, style })
+    v.decorative()
+}
+
+priv fn settings_control(ink: u32, selected: bool = false) -> ui.Style {
+    let tone: u32 = if ink == SETTINGS_DANGER { 0xef4444 } else if selected { 0x38bdf8 } else { 0xffffff }
+    ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+        radius: 4.0
+        pad: ui.Insets.xy(10.0, 8.0)
+        color: .Some(ui.Color.from_rgb(ink, 1.0))
+        bg: .Some(ui.Color.from_rgb(tone, if selected || ink == SETTINGS_DANGER { 0.15 } else { 0.018 }))
+        hover_bg: .Some(ui.Color.from_rgb(tone, if selected || ink == SETTINGS_DANGER { 0.24 } else { 0.044 }))
+        pressed_bg: .Some(ui.Color.from_rgb(tone, 0.19))
+        border_w: 1.0
+        border: .Some(ui.Color.from_rgb(tone, if selected { 0.42 } else { 0.036 }))
+        pressed_border: .Some(ui.Color.from_rgb(SETTINGS_ACCENT, 0.85))
+    }
+}
+
+priv fn settings_button(mut v: ui.View<SettingMsg>, label: str, move msg: SettingMsg, ink: u32 = SETTINGS_INK) {
+    let style = v.style(settings_control(ink))
+    v.button_box(label, label, .Hug, .Fixed { pt: 32.0 }, style, move msg)
+    v.cursor(.Pointer)
+}
+
+priv fn settings_icon(
+    mut v: ui.View<SettingMsg>, key: str, symbol: str, label: str, move msg: SettingMsg, ink: u32 = SETTINGS_MUTED,
+) {
+    let style = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), radius: 4.0
+        hover_bg: .Some(ui.Color.from_rgb(0xffffff, 0.037))
+        pressed_bg: .Some(ui.Color.from_rgb(0x38bdf8, 0.20))
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        v.cursor(.Pointer)
+        v.system_symbol("icon", symbol, 17.0, 13.0, 1, .Color { color: ui.Color.from_rgb(ink, 1.0) })
+        v.decorative()
+    }
+}
+
+priv fn settings_input(
+    mut v: ui.View<SettingMsg>, key: str, label: str, value: str, send: (move str) -> SettingMsg,
+    w: ui.Sizing = .Fill, face: u8 = ui.FACE_MONO,
+) {
+    let style = v.style(ui.Style {
+        font: ui.Font.sized(12.0, face), radius: 4.0
+        pad: ui.Insets.xy(9.0, 6.0)
+        bg: .Some(ui.Color.from_rgb(0x07080d, 0.47))
+        color: .Some(ui.Color.from_rgb(SETTINGS_INK, 1.0))
+        border_w: 1.0
+        border: .Some(ui.Color.from_rgb(0xffffff, 0.068))
+        hover_border: .Some(ui.Color.from_rgb(0xffffff, 0.30))
+        pressed_border: .Some(ui.Color.from_rgb(SETTINGS_ACCENT, 0.85))
+        caret_ink: .Some(ui.Color.from_rgb(SETTINGS_ACCENT, 1.0))
+        focus_for: v.scope_id().child(key)
+    })
+    v.field(key, label, value, ui.FieldSpec { w, style }, send)
+}
+
+priv fn settings_tab_name(page: SettingsPage) -> str {
+    match page {
+        .Appearance => "Appearance"
+        .Profiles => "Profiles"
+        .Terminal => "Terminal"
+        .Session => "Session"
+        .Context => "Context Actions"
+        .Colours => "Colours"
+        .Keybindings => "Keybindings"
+    }
+}
+
+priv fn settings_tab_icon(page: SettingsPage) -> str {
+    let mac = std.os.target() is .MacOs
+    match page {
+        .Appearance => if mac { "circle.lefthalf.filled" } else { "slider.horizontal.3" }
+        .Profiles => if mac { "person.crop.square" } else { "star" }
+        .Terminal => if mac { "terminal" } else { "rectangle.split.2x1.fill" }
+        .Session => if mac { "clock.arrow.circlepath" } else { "arrow.counterclockwise" }
+        .Context => "bolt"
+        .Colours => if mac { "paintpalette" } else { "sparkles" }
+        .Keybindings => if mac { "keyboard" } else { "text.alignleft" }
+    }
+}
+
+priv fn settings_nav(s: Settings, rail: f32, mut v: ui.View<SettingMsg>) {
+    let compact = rail < 160.0
+    let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x101016, 0.84)) })
+    v.col("navigation", ui.Box { w: .Fixed { pt: rail }, h: .Fill, style }) { mut v =>
+        v.row("title", ui.Box { h: .Fixed { pt: 56.0 }, align: .Center, justify: if compact { .Center } else { .Start } }.with_pad_xy(if compact { 0.0 } else { 20.0 }, 0.0)) { mut v =>
+            if compact {
+                v.system_symbol("gear", "gearshape", 18.0, 15.0, 1, .Color { color: ui.Color.from_rgb(SETTINGS_MUTED, 1.0) })
+                v.decorative()
+            } else {
+                v.text("settings", "Settings", settings_text(mut v, 16.0, SETTINGS_INK, ui.FACE_SEMIBOLD))
+                v.describe_heading()
+            }
+        }
+        let pages: [SettingsPage; 7] = [.Appearance, .Profiles, .Terminal, .Session, .Context, .Colours, .Keybindings]
+        v.scroll("sections", ui.Box { h: .Fill, gap: 3.0 }.with_pad_xy(8.0, 4.0)) { mut v =>
+            for page in pages {
+                let selected = page == s.page
+                let label = settings_tab_name(page)
+                let ink = if selected { SETTINGS_ACCENT } else { 0xc2c3cd }
+                let style = v.style(ui.Style {
+                    radius: 4.0, pad: ui.Insets.xy(if compact { 0.0 } else { 9.0 }, 0.0)
+                    bg: .Some(ui.Color.from_rgb(0x38bdf8, if selected { 0.14 } else { 0.0 }))
+                    hover_bg: .Some(if selected { ui.Color.from_rgb(0x38bdf8, 0.19) } else { ui.Color.from_rgb(0xffffff, 0.027) })
+                    pressed_bg: .Some(ui.Color.from_rgb(0x38bdf8, 0.24))
+                })
+                v.row(label, ui.Box { h: .Fixed { pt: 40.0 }, gap: 8.0, align: .Center, justify: if compact { .Center } else { .Start }, style }) { mut v =>
+                    v.on_click(.Page(page))
+                    v.describe_label(label)
+                    v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                    v.cursor(.Pointer)
+                    v.system_symbol("icon", settings_tab_icon(page), 17.0, 13.0, 1, .Color { color: ui.Color.from_rgb(ink, 1.0) })
+                    v.decorative()
+                    if !compact {
+                        v.text("name", label, settings_text(mut v, 13.0, ink, if selected { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn settings_splitter(rail: f32, max_width: f32, origin: f32, mut v: ui.View<SettingMsg>) {
+    let style = v.style(ui.Style {
+        hover_bg: .Some(ui.Color.from_rgb(0x38bdf8, 0.18))
+        pressed_bg: .Some(ui.Color.from_rgb(0x38bdf8, 0.32))
+    })
+    v.row("splitter", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fill, style }) { mut v =>
+        if rail >= 160.0 {
+            v.on_click(.Rail(182.0))
+            v.cursor(.ResizeEW)
+            v.describe_label("Settings sidebar width")
+            v.describe_range(rail, 160.0, max_width, true)
+            v.on_key(.Left, ui.Mods {}, .Rail(rail - 8.0))
+            v.on_key(.Right, ui.Mods {}, .Rail(std.num.min(max_width, rail + 8.0)))
+            v.on_drag { e =>
+                // The scene rebuilds during drag. Anchor to the original hit rectangle.
+                if e.kind is .Cancel { .None } else { .Some(.Rail(std.num.min(max_width, e.rect.x - origin + e.dx))) }
+            }
+        }
+        let line = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffff, 0.032)) })
+        v.rect("edge", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line })
+    }
+}
+
+priv fn settings_header(s: Settings, inset: f32, mut v: ui.View<SettingMsg>) {
+    v.row("bar", ui.Box { h: .Fixed { pt: 56.0 }, gap: 8.0, align: .Center }.with_pad_xy(inset, 0.0)) { mut v =>
+        if s.profile.is_some() { settings_icon(mut v, "back", "arrow.left", "Back to profiles", .Page(.Profiles)) }
+        let title = if s.profile.is_some() { "Edit profile" } else { settings_tab_name(s.page) }
+        v.text_box("heading", title, .Fill, .Hug, settings_text(mut v, 16.0, SETTINGS_INK, ui.FACE_SEMIBOLD))
+        v.describe_heading()
+        settings_icon(mut v, "close", "xmark", "Close settings", .Close)
+    }
+    settings_line(mut v, "rule")
+    if !s.problem.is_empty() {
+        v.col("notice", ui.Box { gap: 8.0 }.with_pad_xy(inset, 10.0)) { mut v =>
+            v.text_box("error", s.problem, .Fill, .Hug, settings_text(mut v, 12.0, SETTINGS_DANGER))
+            if s.confirm == .Discard {
+                v.row("discard", ui.Box { gap: 8.0 }) { mut v =>
+                    settings_button(mut v, "Keep editing", .Confirm(.None))
+                    settings_button(mut v, "Discard edits", .Discard, SETTINGS_DANGER)
+                }
+            }
+        }
+    }
+}
+
+priv fn settings_body(s: Settings, d: AppConfig, rail: f32, max_rail: f32, panel_width: f32, mut v: ui.View<SettingMsg>) {
+    settings_nav(s, rail, mut v)
+    let left = (v.vp().w - panel_width) * 0.5
+    settings_splitter(rail, max_rail, left, mut v)
+    let width = panel_width - rail - 7.0
+    let inset: f32 = if width < 448.0 { 12.0 } else { 24.0 }
+    let space = std.num.max<f32>(0.0, width - 2.0 * inset)
+    v.col("content", ui.Box.fill()) { mut v =>
+        settings_header(s, inset, mut v)
+        let page = if s.profile is .Some(i) { "profile-$i" } else { settings_tab_name(s.page) }
+        v.scroll(page, ui.Box { h: .Fill, gap: 12.0 }.with_pad_xy(inset, 18.0)) { mut v =>
+            match s.page {
+                .Appearance => appearance_settings(s, d, space, mut v)
+                .Profiles => shell_settings(s, d, mut v)
+                .Terminal => terminal_settings(s, d, space, mut v)
+                .Session => settings_switch(mut v, "restore", "Restore tabs on launch", d.restore_on_launch, .Restore)
+                .Context => context_settings(d.context_actions, mut v)
+                .Colours => colour_settings(s.menu, d.theme, space, mut v)
+                .Keybindings => shortcut_settings(s, d, space, mut v)
+            }
+        }
+    }
+}
+
+pub fn draw_settings(s: Settings, c: AppConfig, mut v: ui.View<SettingMsg>) {
+    let vw = v.width()
+    let vh = v.height()
+    let width = std.num.min<f32>(780.0, if vw < 520.0 { vw } else { vw - 40.0 })
+    let height = std.num.min<f32>(584.0, if vh < 440.0 { vh } else { vh - 40.0 })
+    let max_rail = std.num.clamp<f32>(width - 350.0, 160.0, 400.0)
+    let rail = if width < 495.0 { 54.0 } else { std.num.min(s.rail, max_rail) }
+    let scrim = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x020308, 0.54)) })
+    v.stack("settings", ui.Box { h: .Fill, style: scrim }) { mut v =>
+        v.rect("wash", ui.Box.fill())
+        v.on_click(.Close)
+        v.decorative()
+        v.col("center", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let alpha = panel_alpha(c.panel_opacity)
+            let panel = v.style(ui.Style {
+                overlay: true, clip_children: true
+                bg: .Some(ui.Color.from_rgb(0x18181f, alpha))
+                radius: 8.0
+                border_w: 1.0, border: .Some(ui.Color.from_rgb(0xffffff, 0.068))
+                shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.40
+                frost: if c.panel_opacity < 100 { 1.0 } else { 0.0 }
+            })
+            v.row("dialog", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height }, style: panel }) { mut v =>
+                v.describe_dialog()
+                v.describe_label("Settings")
+                if s.pending is .Some(draft) {
+                    settings_body(s, draft, rail, max_rail, width, mut v)
+                } else {
+                    settings_body(s, c, rail, max_rail, width, mut v)
+                }
+            }
+        }
+    }
+}

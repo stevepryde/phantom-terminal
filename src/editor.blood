@@ -1,0 +1,47 @@
+namespace phantom
+
+// Only an explicit action on a still-current manifest reaches the desktop
+// opener. Use a file argument to a fixed native tool, independent of PATH,
+// shell aliases, editor environment variables, and project configuration.
+fn Runtime.edit_manifest(mut r: Runtime, ctx: Context)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { Error } {
+    if ctx.project is .Some(p) {
+        verify_project(p)?
+    } else if ctx.rejected_manifest.is_none() || manifest_source(ctx.directory)? != ctx.rejected_manifest {
+        fail Error { message: "The manifest changed. Refresh the sidebar." }
+    }
+    let file = std.path.join(ctx.directory, ".phantom.yml")
+    let mac = std.os.target() is .MacOs
+    let cmd = std.sys.command(if mac { "/usr/bin/open" } else { "/usr/bin/xdg-open" })
+    if mac { cmd.args.push("-t") }
+    cmd.args.push(move file)
+    cmd.cwd = "/"
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null,
+        own_group: false, reset_sigpipe: true, detached: true
+    }) catch {
+        std.sys.IoError { .. } => fail Error { message: "Could not open the project manifest in an editor." }
+    }
+    r.editors.push_linear(move child)
+}
+
+// xdg-open can remain alive as long as the editor. Poll it off the input
+// path, and let a running editor outlive the terminal window on shutdown.
+fn Runtime.poll_editors(mut r: Runtime, mut d: Desk) needs { std.sys.Process } {
+    let i = r.editors.len()
+    while i > 0 {
+        i -= 1
+        let result = r.editors[i].try_wait() ?? .Some(.Unknown)
+        if result.is_none() { continue }
+        let child = r.editors.remove(i) ?? continue
+        release_editor(move child)
+        if !(result is .Some(.Code { code: 0 })) { d.notify("Could not open .phantom.yml in an editor.") }
+    }
+}
+
+fn release_editor(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match move child.detach() {
+        .Ok(_) => {}
+        .Err(std.sys.IoDetachError { child: pending, .. }) => pending.abort()
+    }
+}

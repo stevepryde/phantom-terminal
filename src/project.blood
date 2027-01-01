@@ -1,0 +1,289 @@
+namespace phantom
+
+/// This record is inert. Only an explicit review may add it to the trusted list.
+@derive(std.Json, std.Eq)
+@std.Json(deny_unknown_fields)
+pub struct TrustedProject {
+    pub root: str
+    pub manifest_source: str
+    pub name: str
+    pub tasks: Vec<TrustedTask>
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(deny_unknown_fields)
+pub struct TrustedTask {
+    pub id: str
+    pub title: str
+    pub cwd: str
+    pub source_cwd: str
+    pub run: Option<ContextRun>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ContextRun {
+    pub program: str
+    pub args: Vec<str> = []
+    pub env: Map<str, str> = Map.new()
+}
+
+impl std.Eq for ContextRun {
+    fn eq(a: Self, b: Self) -> bool {
+        if a.program != b.program || a.args != b.args || a.env.len() != b.env.len() { return false }
+        for key in a.env.keys_view() {
+            if a.env.get_view(key) != b.env.get_view(key) { return false }
+        }
+        true
+    }
+}
+
+pub fn same_project(a: TrustedProject, b: TrustedProject) -> bool { a == b }
+
+priv const MANIFEST_LIMIT: u64 = 65_536
+
+pub fn loader_env_key(key: str) -> bool {
+    key.starts_with("LD_") || key.starts_with("DYLD_") || match key {
+        "LIBPATH" | "SHLIB_PATH" | "_RLD_LIST" | "LDR_PRELOAD" | "LDR_PRELOAD64" => true
+        _ => false
+    }
+}
+
+pub fn reserved_task_env(key: str) -> bool {
+    let upper = std.text.ascii_upper_str(key)
+    upper.starts_with("GIT_") || loader_env_key(upper) || match upper {
+        "BASH_ENV" | "CLICOLOR" | "COLORTERM" | "ENV" | "HOME" | "LOGNAME" | "LSCOLORS"
+        | "NODE_OPTIONS" | "PATH" | "PERL5LIB" | "PYTHONPATH" | "RUBYOPT" | "SHELL"
+        | "TERM" | "TERM_PROGRAM" | "TERM_PROGRAM_VERSION" | "USER" | "ZDOTDIR" => true
+        _ => false
+    }
+}
+
+priv fn task_env_name(key: str) -> bool {
+    if key.is_empty() || key.len() > 128 || std.text.is_ascii_digit(key.byte(0)) { return false }
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if c != '_' && !std.text.is_ascii_alnum(c) { return false }
+    }
+    !reserved_task_env(key)
+}
+
+pub fn validate_run(run: ContextRun) fails { Error } {
+    // The fixed startup uses /usr/bin/env. An '=' here would change an
+    // executable into an assignment and promote argv[1] to the program.
+    if !context_text(run.program, 4096) || run.program.contains("=") {
+        fail Error { message: "Invalid task program." }
+    }
+    if run.args.len() > 128 || run.env.len() > 128 {
+        fail Error { message: "Tasks allow up to 128 arguments and 128 environment variables." }
+    }
+    for arg in run.args {
+        if !context_text(arg, 4096, true) { fail Error { message: "Invalid task argument." } }
+    }
+    run.env.for_each(validate_task_env_entry)?
+}
+
+priv fn validate_task_env_entry(key: str, value: str) fails { Error } {
+    if !task_env_name(key) { fail Error { message: "Invalid or reserved task environment key." } }
+    if !context_text(value, 16_384, true) { fail Error { message: "Invalid task environment value." } }
+}
+
+// Both providers read a single, bounded YAML document. Aliases, merges and
+// explicit tags could give the reviewing and executing parsers different data.
+priv fn context_yaml(source: str, file: str, limit: u64) -> yaml.Doc fails { Error } {
+    if source.is_empty() || source.len() > limit || source.contains("\0") {
+        fail Error { message: "Expected nonempty $file of at most $limit bytes without NULs." }
+    }
+    let doc = yaml.Doc.parse(source, yaml.Options {
+        max_depth: 32
+        max_nodes: 131_072
+        max_decoded_bytes: limit
+        max_input_bytes: limit
+        allow_duplicate_keys: false
+        validate_aliases: true
+    }) catch {
+        yaml.Error { line, col, .. } => fail Error { message: "Invalid $file at line $line, column $col." }
+    }
+    for i in 0..doc.node_count() {
+        let id = yaml.NodeId { idx: i.to_u32() }
+        if doc.kind(id) is .Alias || doc.anchor(id).is_some() || doc.tag(id).is_some()
+            || (doc.kind(id) is .Map && doc.get(id, "<<").is_some()) {
+            fail Error { message: "Unsupported YAML alias, anchor, merge or tag in $file." }
+        }
+    }
+    doc
+}
+
+priv fn config_root(doc: yaml.Doc) -> yaml.NodeId fails { Error } {
+    let .Some(root) = doc.root_id() else { fail Error { message: "Missing YAML document." } }
+    if !(doc.kind(root) is .Map) { fail Error { message: "Expected a YAML mapping." } }
+    root
+}
+
+priv fn required_field(doc: yaml.Doc, parent: yaml.NodeId, key: str) -> yaml.NodeId fails { Error } {
+    let .Some(node) = doc.get(parent, key) else { fail Error { message: "Missing required YAML field '$key'." } }
+    node
+}
+
+priv fn config_child(doc: yaml.Doc, node: yaml.NodeId, index: u64) -> yaml.NodeId fails { Error } {
+    let .Some(child) = doc.at(node, index) else { fail Error { message: "Incomplete YAML collection." } }
+    child
+}
+
+priv fn config_string(doc: yaml.Doc, node: yaml.NodeId) -> str fails { Error } {
+    if doc.is_null(node) { fail Error { message: "Expected text, found null." } }
+    let .Some(value) = doc.as_str(node) else { fail Error { message: "Expected a YAML string." } }
+    value
+}
+
+priv fn manifest_fields(doc: yaml.Doc, parent: yaml.NodeId, allowed: Vec<str>) fails { Error } {
+    if !(doc.kind(parent) is .Map) || doc.pair_count(parent) > allowed.len() {
+        fail Error { message: "Expected a .phantom.yml mapping with only supported fields." }
+    }
+    for i in 0..doc.pair_count(parent) {
+        let key = config_string(doc, config_child(doc, parent, i * 2)?)?
+        if !allowed.contains(key) { fail Error { message: "Unknown field in .phantom.yml." } }
+    }
+}
+
+priv fn parse_task_run(doc: yaml.Doc, node: yaml.NodeId) -> ContextRun fails { Error } {
+    manifest_fields(doc, node, ["program", "args", "env"])?
+    let program = config_string(doc, required_field(doc, node, "program")?)?
+    let run = ContextRun { program: move program }
+    if doc.get(node, "args") is .Some(args) {
+        if !(doc.kind(args) is .Seq) || doc.child_count(args) > 128 {
+            fail Error { message: "Expected a list of up to 128 task arguments." }
+        }
+        for i in 0..doc.child_count(args) {
+            run.args.push(config_string(doc, config_child(doc, args, i)?)?)
+        }
+    }
+    if doc.get(node, "env") is .Some(env) {
+        if !(doc.kind(env) is .Map) || doc.pair_count(env) > 128 {
+            fail Error { message: "Expected a mapping of up to 128 task environment variables." }
+        }
+        for i in 0..doc.pair_count(env) {
+            let key = config_string(doc, config_child(doc, env, i * 2)?)?
+            let value = config_string(doc, config_child(doc, env, i * 2 + 1)?)?
+            run.env.insert(move key, move value)
+        }
+    }
+    validate_run(run)?
+    run
+}
+
+priv struct ManifestTask {
+    priv id: str
+    priv title: str
+    priv cwd: str
+    priv run: Option<ContextRun>
+}
+
+priv fn parse_manifest_task(doc: yaml.Doc, node: yaml.NodeId) -> ManifestTask fails { Error } {
+    manifest_fields(doc, node, ["id", "title", "cwd", "run"])?
+    let id = config_string(doc, required_field(doc, node, "id")?)?
+    let title = config_string(doc, required_field(doc, node, "title")?)?
+    if !context_text(id, 128) || !context_text(title, 256) {
+        fail Error { message: "Invalid tab id or title." }
+    }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if c != '-' && c != '_' && !std.text.is_ascii_alnum(c) {
+            fail Error { message: "Tab ids allow only ASCII letters, digits, hyphens and underscores." }
+        }
+    }
+    let cwd = if doc.get(node, "cwd") is .Some(field) { config_string(doc, field)? } else { "." }
+    if !context_text(cwd, 4096) || cwd.starts_with("/") || cwd.split("/").contains("..") {
+        fail Error { message: "Tab cwd must be a relative path inside the project." }
+    }
+    let run: Option<ContextRun> = .None
+    if doc.get(node, "run") is .Some(field) && !doc.is_null(field) {
+        run = .Some(parse_task_run(doc, field)?)
+    }
+    ManifestTask { id: move id, title: move title, cwd: move cwd, run: move run }
+}
+
+priv fn parse_manifest(source: str) -> (str, Vec<ManifestTask>) fails { Error } {
+    let doc = context_yaml(source, ".phantom.yml", MANIFEST_LIMIT)?
+    let root = config_root(doc)?
+    manifest_fields(doc, root, ["version", "name", "tabs"])?
+    if doc.as_u64(required_field(doc, root, "version")?) != .Some(1) {
+        fail Error { message: "Expected .phantom.yml version 1." }
+    }
+    let name = config_string(doc, required_field(doc, root, "name")?)?
+    if !context_text(name, 256) { fail Error { message: "Invalid .phantom.yml project name." } }
+    let tabs = required_field(doc, root, "tabs")?
+    let count = doc.child_count(tabs)
+    if !(doc.kind(tabs) is .Seq) || count == 0 || count > 32 {
+        fail Error { message: "Expected a list of 1 to 32 tabs in .phantom.yml." }
+    }
+    let tasks: Vec<ManifestTask> = []
+    for i in 0..count {
+        let task = parse_manifest_task(doc, config_child(doc, tabs, i)?)?
+        for prior in tasks {
+            if prior.id == task.id { fail Error { message: "Duplicate tab id in .phantom.yml." } }
+        }
+        tasks.push(move task)
+    }
+    (move name, move tasks)
+}
+
+priv fn project_dir(root: str, path: str) -> bool {
+    path == root || (valid_context_path(path) && std.path.is_under_in(.Posix, path, root))
+}
+
+/// Validate persisted task data without requiring a mounted or reachable
+/// project. Filesystem identities are checked again on trust and launch.
+pub fn validate_project(p: TrustedProject) fails { Error } {
+    if !valid_context_path(p.root) { fail Error { message: "Invalid trusted project root." } }
+    let (name, tasks) = parse_manifest(p.manifest_source)?
+    if name != p.name || tasks.len() != p.tasks.len() {
+        fail Error { message: "Trusted project does not match .phantom.yml." }
+    }
+    for i in 0..tasks.len() {
+        let task = p.tasks[i]
+        let source = tasks[i]
+        if task.id != source.id || task.title != source.title || task.source_cwd != source.cwd
+            || task.run != source.run || !project_dir(p.root, task.cwd) {
+            fail Error { message: "Trusted task does not match its project and manifest." }
+        }
+    }
+}
+
+pub fn load_project(path: str) -> Option<TrustedProject>
+    needs { std.os.Libc, std.sys.Fs } fails { Error } {
+    let root = canonical_dir(path)?
+    let .Some(source) = manifest_source(root)? else { return .None }
+    .Some(project_from_source(root, source)?)
+}
+
+fn manifest_source(root: str) -> Option<str> needs { std.os.Libc, std.sys.Fs } fails { Error } {
+    read_context_file(std.path.join(root, ".phantom.yml"), MANIFEST_LIMIT)?
+}
+
+fn project_from_source(root: str, source: str) -> TrustedProject
+    needs { std.os.Libc, std.sys.Fs } fails { Error } {
+    let (name, tabs) = parse_manifest(source)?
+    let tasks: Vec<TrustedTask> = []
+    for tab in tabs {
+        let cwd = canonical_dir(std.path.join(root, tab.cwd)) catch {
+            Error { .. } => fail Error { message: "Cannot resolve a tab working directory." }
+        }
+        if !project_dir(root, cwd) { fail Error { message: "Tab cwd escapes the project root." } }
+        tasks.push(TrustedTask {
+            id: tab.id.clone()
+            title: tab.title.clone()
+            cwd: move cwd
+            source_cwd: tab.cwd.clone()
+            run: tab.run.clone()
+        })
+    }
+    TrustedProject { root: root.clone(), manifest_source: source.clone(), name: move name, tasks: move tasks }
+}
+
+pub fn verify_project(p: TrustedProject) needs { std.os.Libc, std.sys.Fs } fails { Error } {
+    let .Some(current) = load_project(p.root)? else { fail Error { message: ".phantom.yml no longer exists." } }
+    if !same_project(p, current) {
+        fail Error { message: "The manifest or project directories changed. Review the project again." }
+    }
+}

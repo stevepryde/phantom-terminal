@@ -1,0 +1,93 @@
+namespace phantom
+
+// Darwin's 64-bit struct passwd (<pwd.h>). getpwuid_r keeps all string
+// storage in our buffer so other account lookups cannot invalidate it.
+@repr(C)
+priv struct DarwinPasswd {
+    priv name: u64 = 0
+    priv password: u64 = 0
+    priv uid: u32 = 0
+    priv gid: u32 = 0
+    priv change: i64 = 0
+    priv class_name: u64 = 0
+    priv gecos: u64 = 0
+    priv home: u64 = 0
+    priv shell: u64 = 0
+    priv expire: i64 = 0
+}
+
+pub shareable extern service DirectorySys {
+    @target(os: "macos")
+    priv fn uid() -> u32 = "getuid"
+    @target(os: "macos")
+    priv fn account(uid: u32, mut entry: DarwinPasswd, mut buffer: [u8], mut result: u64) -> i32 = "getpwuid_r"
+    @target(os: "macos")
+    priv fn length(address: u64) -> u64 = "strlen"
+    @target(os: "macos")
+    priv fn copy(@ptr mut dest: [u8], address: u64, count: u64) -> u64 = "memcpy"
+    @target(os: "macos")
+    priv fn pid_info(pid: i32, flavor: i32, arg: u64, @ptr mut buffer: [u8], size: i32) -> i32 = "proc_pidinfo"
+}
+
+priv struct Account {
+    priv home: str
+    priv shell: str
+    priv user: str
+}
+
+priv fn account_text(address: u64) -> Option<str> needs { DirectorySys } {
+    if address == 0 { return .None }
+    let length = DirectorySys.length(address)
+    if length == 0 || length > 4096 { return .None }
+    let bytes = std.bytes.Bytes.zeroed(length)
+    let _ = DirectorySys.copy(mut bytes.slice_mut(0, length), address, length)
+    try bytes.to_str()
+}
+
+priv fn keep_account_buffer(_buffer: std.bytes.Bytes) {}
+
+priv fn login_account() -> Account needs { DirectorySys, std.sys.Env } {
+    let account = Account {
+        home: std.sys.Env.var_non_empty("HOME") ?? "",
+        shell: std.sys.Env.var_non_empty("SHELL") ?? "/bin/sh",
+        user: std.sys.Env.var_non_empty("USER") ?? std.sys.Env.var_non_empty("LOGNAME") ?? "",
+    }
+    // Match the target directly so the compiler omits Darwin FFI on Linux.
+    if std.os.target() is .MacOs {
+        let entry = DarwinPasswd {}
+        let bytes = std.bytes.Bytes.zeroed(16_384)
+        defer keep_account_buffer(bytes)
+        let result: u64 = 0
+        let status = DirectorySys.account(DirectorySys.uid(), mut entry, mut bytes.slice_mut(0, 16_384), mut result)
+        if status == 0 && result != 0 {
+            if account_text(entry.home) is .Some(home) { account.home = move home }
+            if account_text(entry.shell) is .Some(shell) { account.shell = move shell }
+            if account_text(entry.name) is .Some(name) { account.user = move name }
+        }
+    }
+    account
+}
+
+/// Only kernel-reported paths may drive persistence and context discovery.
+pub fn child_directory(process_id: u32) -> Option<str> needs { std.os.Libc, DirectorySys } {
+    if process_id == 0 || process_id > 0x7fff_ffff { return .None }
+    if std.os.target() is .MacOs {
+        // <sys/proc_info.h>: PROC_PIDVNODEPATHINFO returns two vnode_info_path
+        // records. The first (pvi_cdir) holds vnode_info then vip_path[MAXPATHLEN].
+        let path_start: u64 = 152
+        let path_end = path_start + 1024
+        let size = path_end * 2
+        let info = std.bytes.Bytes.zeroed(size)
+        let n = DirectorySys.pid_info(process_id.to_i32(), 9, 0, mut info.slice_mut(0, size), size.to_i32())
+        if n != size.to_i32() { return .None }
+        let end = std.bytes.find_byte(info, path_start, path_end, 0)
+        if end == path_end || info.view_of()[path_start] != '/' { return .None }
+        return try std.text.from_utf8_slice(info.view_of()[path_start..end])
+    }
+    let dir = std.os.DirFd.open_dir("/proc/$process_id") ?? return .None
+    defer dir.close_quiet()
+    let bytes: [u8; 4096] = [0; 4096]
+    let n = std.os.readlinkat(dir, "cwd", mut bytes) ?? return .None
+    if n == 0 || n == bytes.len() || bytes[0] != '/' { return .None }
+    try std.text.from_utf8_slice(bytes[0..n])
+}

@@ -1,0 +1,165 @@
+namespace phantom
+
+priv fn launch_fixture() -> std.r#test.TempDir needs { std.os.Libc, std.sys.Fs }
+    fails { Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("target")?
+    std.r#test.TempDir.new_in(canonical_dir("target")?, "launch")?
+}
+
+priv fn launch_executable(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, "#!/bin/sh\n$body")?
+    let file = std.sys.Fs.open(path, .Read)?
+    defer { std.sys.Fs.close(move file) ?? () }
+    std.sys.set_file_mode(file, 0o700)?
+}
+
+priv fn child_output(mut child: pty.Pty) -> str needs { pty.PtySys, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    while child.read_within(mut out, std.time.seconds(3))? != 0 {}
+    out.to_str()?.replace("\r\n", "\n")
+}
+
+priv fn launch_refused(config: AppConfig, request: NewTabRequest) -> bool
+    needs { DirectorySys, std.sys.Env, std.sys.Fs, std.os.Libc, pty.PtySys } {
+    let result = spawn_shell(config, request, pty.WinSize.new(24, 80)) ?? return true
+    let Launched { child, .. } = move result
+    let _ = child.kill_and_close()
+    false
+}
+
+// Report what actually arrived in the PTY before handing off to Bash. Keep the
+// plain shell alive for the kernel cwd query. No user rc or history files.
+priv const PROFILE_PROBE: str = r#"if [ "$#" -eq 1 ]; then read -r line; fi
+printf 'profile=<%s> tty=' "$1"
+shift
+stty size
+pwd
+printf '%s %s %s\n' "$TERM" "$COLORTERM" "$EDITOR"
+printf 'loader=<%s><%s>\n' "$LIBPATH" "$LD_LIBRARY_PATH"
+if [ "$#" -eq 0 ]; then exit 0; fi
+exec /bin/bash --noprofile --norc "$@"
+"#
+
+priv const LAUNCH_MANIFEST: str = r#"version: 1
+name: Probe
+tabs:
+  - id: task
+    title: Task
+    cwd: work area
+    run:
+      program: ./report
+      args: ['one two', '$(printf substituted)', '', 'a;b']
+      env: {PROBE: 'literal $USER & more'}
+"#
+
+test "ordinary and trusted tabs share a live profile, directory, terminal and literal argv" {
+    provide { std.os.Libc, DirectorySys, std.sys.SystemFs, std.sys.Env.Test, pty.PtySys } {
+        let tmp = launch_fixture()?
+        defer tmp.close_quiet()
+        let dir = tmp.join("work area")?
+        std.sys.Fs.make_dir_all(dir)?
+        let shell = tmp.join("profile")?
+        launch_executable(shell, PROFILE_PROBE)?
+        launch_executable("$dir/report", r#"printf 'env=<%s> argc=%s\n' "$PROBE" "$#"
+printf 'arg=<%s>\n' "$@"
+"#)?
+        let file = tmp.join(".phantom.yml")?
+        std.sys.write_text(file, LAUNCH_MANIFEST)?
+        let project = load_project(tmp.path())? ?? fail Error { message: "Missing launch fixture." }
+        let c = AppConfig {
+            shell_profiles: [
+                ShellProfile { id: "other", name: "Other", command: "/usr/bin/false" },
+                ShellProfile { id: "probe", name: "Test", command: move shell, args: ["one argument"] }
+            ],
+            default_shell_profile_id: "probe",
+        }
+        std.sys.Env.Test.set("HISTFILE", "/dev/null")
+        std.sys.Env.Test.set("EDITOR", "text-editor")
+        std.sys.Env.Test.set("LIBPATH", "/discard")
+        std.sys.Env.Test.set("LD_LIBRARY_PATH", "/discard")
+        let plain: NewTabRequest = .Shell { cwd: dir.clone() }
+        let task: NewTabRequest = .Task { project: project.clone(), id: "task" }
+        let size = pty.WinSize.new(31, 97)
+        let normal = spawn_shell(c, plain, size)?
+        let Launched { child, .. } = move normal
+        defer { let _ = child.kill_and_close() }
+        assert child_directory(child.process_id().raw()) == .Some(dir.clone())
+        child.write_all("\n")?
+        let ordinary = child_output(mut child)?
+        let expected = "profile=<one argument> tty=31 97\n$dir\nxterm-256color truecolor text-editor\nloader=<><>\n"
+        assert ordinary.contains(expected)
+
+        assert launch_refused(c, task)
+        c.trusted_projects.push(move project)
+        c.context_actions.enabled = false
+        assert launch_refused(c, task)
+        c.context_actions.enabled = true
+        let launched = spawn_shell(c, task, size)?
+        let Launched { child: running, .. } = move launched
+        defer { let _ = running.kill_and_close() }
+        let output = child_output(mut running)?
+        assert output.contains(expected)
+        assert output.contains(r#"env=<literal $USER & more> argc=4
+arg=<one two>
+arg=<$(printf substituted)>
+arg=<>
+arg=<a;b>
+"#)
+
+        std.sys.write_text(file, "$LAUNCH_MANIFEST\n")?
+        assert launch_refused(c, task)
+    }
+}
+
+test "Deploy binds the executable before login and rechecks the reviewed file" {
+    provide { std.os.Libc, DirectorySys, std.sys.SystemFs, std.sys.Env.Test, pty.PtySys } {
+        let tmp = launch_fixture()?
+        defer tmp.close_quiet()
+        let file = tmp.join("deploy.yml")?
+        let source = "name: app\noperation:\n  'test build':\n    stage: []\n"
+        std.sys.write_text(file, source)?
+        let graph = load_deploy(tmp.path())? ?? fail Error { message: "Missing deploy fixture." }
+        let bin = tmp.join("tools")?
+        std.sys.Fs.make_dir_all(bin)?
+        let program = "$bin/spdeploy"
+        launch_executable(program, "exit 1")?
+        std.sys.Env.Test.set("PATH", bin)
+        // Observe argv at the actual process boundary without invoking a
+        // deployment tool, even if the wrong executable were selected.
+        let profile = tmp.join("probe")?
+        launch_executable(profile, r#"printf '<%s>\n' "$@""#)?
+        let c = AppConfig {
+            shell_profiles: [ShellProfile { id: "default", name: "Probe", command: move profile }]
+        }
+        let request: NewTabRequest = .Deploy { graph: move graph, name: "test build" }
+        let launched = spawn_shell(c, request, pty.WinSize.new(24, 80))?
+        let Launched { child, .. } = move launched
+        defer { let _ = child.kill_and_close() }
+        let output = child_output(mut child)?
+        assert output.ends_with("<$program>\n<--config>\n<$file>\n<--operation=test build>\n")
+        std.sys.write_text(file, "$source# changed\n")?
+        assert launch_refused(c, request)
+    }
+}
+
+test "requested profile and directory override the default and reject invalid launches" {
+    provide { std.os.Libc, DirectorySys, std.sys.SystemFs, std.sys.Env.Test, pty.PtySys } {
+        let tmp = launch_fixture()?
+        defer tmp.close_quiet()
+        let c = AppConfig {
+            shell_profiles: [
+                ShellProfile { id: "default", name: "Other", command: "/usr/bin/false" },
+                ShellProfile { id: "pwd", name: "Working directory", command: "pwd", cwd: .Some("/") },
+            ]
+        }
+        let request: NewTabRequest = .Shell { profile_id: "pwd", cwd: tmp.path().clone() }
+        let launched = spawn_shell(c, request, pty.WinSize.new(24, 80))?
+        let Launched { child, .. } = move launched
+        defer { let _ = child.kill_and_close() }
+        assert child_output(mut child)?.trim() == tmp.path()
+        assert launch_refused(c, .Shell { profile_id: "pwd", cwd: "/\0bad" })
+        c.shell_profiles[1].args.push("invalid\0arg")
+        assert launch_refused(c, request)
+    }
+}

@@ -1,0 +1,256 @@
+namespace phantom
+
+pub const MAX_SERIALIZED_APP_CONFIG_BYTES: u64 = 64 * 1024 * 1024
+pub const MAX_TRUSTED_PROJECTS: u64 = 64
+
+/// Field names and defaults are part of the SQLite settings format.
+@derive(std.Json, std.Eq)
+pub struct AppConfig {
+    pub font_family: str = "monospace"
+    pub font_size: u64 = 14
+    pub line_height: f64 = 1.2
+    pub cursor_style: str = "block"
+    pub cursor_blink: bool = true
+    pub ui_theme: str = "phantom"
+    pub terminal_background: str = "phantom"
+    pub terminal_background_opacity: u64 = 24
+    pub panel_opacity: u64 = 85
+    pub theme: Theme = Theme {}
+    pub shell_profiles: Vec<ShellProfile> = [ShellProfile { id: "default", name: "Default Shell" }]
+    pub default_shell_profile_id: str = "default"
+    pub keybindings: Vec<Keybinding> = default_keybindings()
+    pub restore_on_launch: bool = true
+    pub tab_layout: str = "horizontal"
+    pub window_chrome: str = "system"
+    pub window_size: Option<WindowSize> = .None
+    pub scrollback_lines: u64 = 10_000
+    pub context_actions: ContextActionsConfig = ContextActionsConfig {}
+    pub trusted_projects: Vec<TrustedProject> = []
+}
+
+@derive(Copy, std.Json, std.Eq)
+pub struct WindowSize {
+    pub width: u64
+    pub height: u64
+}
+
+/// An empty command uses the user's shell. Arguments are always passed verbatim.
+@derive(std.Json, std.Eq)
+pub struct ShellProfile {
+    pub id: str
+    pub name: str
+    pub command: str = ""
+    pub args: Vec<str> = []
+    pub cwd: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq)
+pub struct Keybinding {
+    pub id: str
+    pub action: str
+    pub keys: str
+}
+
+@derive(Copy, std.Eq)
+pub enum KeybindingAction {
+    NewTab
+    CloseTab
+    RenameTab
+    TogglePalette
+    ToggleSettings
+}
+
+pub fn keybinding_action(id: str) -> Option<KeybindingAction> {
+    match id {
+        "tab.new" => .Some(.NewTab)
+        "tab.close" => .Some(.CloseTab)
+        "tab.rename" => .Some(.RenameTab)
+        "palette.toggle" => .Some(.TogglePalette)
+        "settings.toggle" => .Some(.ToggleSettings)
+        _ => .None
+    }
+}
+
+pub fn default_keybindings() -> Vec<Keybinding> {
+    [
+        Keybinding { id: "new-tab", action: "tab.new", keys: "CmdOrCtrl+T" },
+        Keybinding { id: "close-tab", action: "tab.close", keys: "CmdOrCtrl+W" },
+        Keybinding { id: "rename-tab", action: "tab.rename", keys: "F2" },
+        Keybinding { id: "command-palette", action: "palette.toggle", keys: "CmdOrCtrl+K" },
+        Keybinding { id: "settings", action: "settings.toggle", keys: "CmdOrCtrl+Comma" },
+    ]
+}
+
+pub fn default_config() -> AppConfig { AppConfig {} }
+
+/// A validated configuration has at least one profile and a matching default.
+pub fn profile_index(c: AppConfig, id: str) -> u64 {
+    let fallback: u64 = 0
+    for i in 0..c.shell_profiles.len() {
+        if c.shell_profiles[i].id == id { return i }
+        if c.shell_profiles[i].id == c.default_shell_profile_id { fallback = i }
+    }
+    fallback
+}
+
+priv fn decode_config(raw: str) -> AppConfig fails { Error } {
+    check_config_size(raw.len())?
+    let c = std.json.decode<AppConfig>(raw) catch {
+        std.json.Bad { at, .. } => fail Error { message: "Invalid settings JSON at byte $at" }
+    }
+    if std.text.eq_ignore_ascii_case(c.theme.selection, "#33415580") {
+        c.theme.selection = Theme {}.selection
+    }
+    migrate_plugins(mut c.context_actions)?
+    c
+}
+
+pub fn parse_config(raw: str) -> AppConfig fails { Error } {
+    let c = decode_config(raw)?
+    validate_config(c)?
+    c
+}
+
+// Old versions accepted some task manifests (for example a program name
+// containing '=') which are no longer safe to pass to env. Only remove
+// approvals that fail validation. All other settings must still pass.
+fn recover_preferences(raw: str) -> AppConfig fails { Error } {
+    let c = decode_config(raw)?
+    if c.trusted_projects.len() > MAX_TRUSTED_PROJECTS {
+        fail Error { message: "Too many trusted projects" }
+    }
+    let roots = std.BTreeSet.new<str>()
+    for p in c.trusted_projects {
+        if !roots.insert(p.root.clone()) {
+            fail Error { message: "Duplicate trusted project root" }
+        }
+    }
+    c.trusted_projects.retain { p => (try validate_project(p)).is_ok() }
+    validate_config(c)?
+    c
+}
+
+pub fn encode_config(c: AppConfig) -> str fails { Error } {
+    validate_config(c)?
+    std.json.encode(c)
+}
+
+priv fn check_config_size(size: u64) fails { Error } {
+    if size > MAX_SERIALIZED_APP_CONFIG_BYTES {
+        fail Error { message: "Saved settings cannot exceed 64 MiB" }
+    }
+}
+
+pub fn validate_config(c: AppConfig) fails { Error } {
+    config_identifier("Font family", c.font_family)?
+    if c.font_size < 8 || c.font_size > 48 {
+        fail Error { message: "Font size must be between 8 and 48" }
+    }
+    if !c.line_height.is_finite() || c.line_height < 1.0 || c.line_height > 2.5 {
+        fail Error { message: "Line height must be between 1 and 2.5" }
+    }
+    if c.cursor_style != "block" && c.cursor_style != "bar" && c.cursor_style != "underline" {
+        fail Error { message: "Choose a block, bar or underline cursor" }
+    }
+    if !ui_themes().contains(c.ui_theme) {
+        fail Error { message: "Unknown UI theme" }
+    }
+    if c.terminal_background != "none" && c.terminal_background != "phantom" && c.terminal_background != "dragon" {
+        fail Error { message: "Unknown terminal background" }
+    }
+    if c.terminal_background_opacity > 60 {
+        fail Error { message: "Background opacity cannot exceed 60%" }
+    }
+    if c.panel_opacity < 50 || c.panel_opacity > 100 {
+        fail Error { message: "Panel opacity must be between 50% and 100%" }
+    }
+    if c.scrollback_lines > 1_000_000 {
+        fail Error { message: "Scrollback cannot exceed 1,000,000 lines" }
+    }
+    if c.tab_layout != "horizontal" && c.tab_layout != "vertical" {
+        fail Error { message: "Tabs must be horizontal or vertical" }
+    }
+    if c.window_chrome != "system" && c.window_chrome != "custom" {
+        fail Error { message: "Choose system or custom window chrome" }
+    }
+    if c.window_size is .Some(size) {
+        if size.width == 0 || size.height == 0 || size.width > 16_384 || size.height > 16_384 {
+            fail Error { message: "Window dimensions must be between 1 and 16,384 logical pixels" }
+        }
+    }
+    validate_theme(c.theme)?
+    validate_profiles(c)?
+    validate_keybindings(c.keybindings)?
+    validate_context_actions(c.context_actions)?
+    if c.trusted_projects.len() > MAX_TRUSTED_PROJECTS {
+        fail Error { message: "Too many trusted projects" }
+    }
+    let roots = std.BTreeSet.new<str>()
+    for project in c.trusted_projects {
+        validate_project(project)?
+        if !roots.insert(project.root.clone()) {
+            fail Error { message: "Duplicate trusted project root" }
+        }
+    }
+
+    // Count escaped JSON bytes before allocating the output. Per-field bounds
+    // alone do not limit the combined size of profiles and trusted tasks.
+    let scratch: [u8; 1] = [0]
+    let bytes: u64 = 0
+    std.Json.to_json(c, mut scratch, mut bytes)
+    check_config_size(bytes)?
+}
+
+priv fn config_text(label: str, value: str, limit: u64) fails { Error } {
+    if value.len() > limit {
+        fail Error { message: "$label cannot exceed $limit bytes" }
+    }
+    if value.contains("\x00") {
+        fail Error { message: "$label cannot contain NUL bytes" }
+    }
+}
+
+priv fn config_identifier(label: str, value: str) fails { Error } {
+    config_text(label, value, 128)?
+    for c in value.chars() {
+        if !std.text.is_whitespace(c) { return }
+    }
+    fail Error { message: "$label cannot be empty" }
+}
+
+priv fn validate_profiles(c: AppConfig) fails { Error } {
+    if c.shell_profiles.is_empty() || c.shell_profiles.len() > 64 {
+        fail Error { message: "Keep between 1 and 64 shell profiles" }
+    }
+    let ids = std.BTreeSet.new<str>()
+    for profile in c.shell_profiles {
+        config_identifier("Shell profile ID", profile.id)?
+        if !ids.insert(profile.id.clone()) {
+            fail Error { message: "Duplicate shell profile ID" }
+        }
+        config_text("Shell profile name", profile.name, 128)?
+        config_text("Shell command", profile.command, 4096)?
+        if profile.args.len() > 128 {
+            fail Error { message: "Shell profiles allow up to 128 arguments" }
+        }
+        for arg in profile.args { config_text("Shell argument", arg, 4096)? }
+        if profile.cwd is .Some(cwd) { config_text("Shell directory", cwd, 4096)? }
+    }
+    if !ids.contains(c.default_shell_profile_id) {
+        fail Error { message: "Choose an existing default shell profile" }
+    }
+}
+
+priv fn validate_keybindings(bindings: Vec<Keybinding>) fails { Error } {
+    if bindings.len() > 128 { fail Error { message: "Too many keybindings" } }
+    let ids = std.BTreeSet.new<str>()
+    for binding in bindings {
+        config_identifier("Keybinding ID", binding.id)?
+        config_identifier("Keybinding action", binding.action)?
+        config_identifier("Keybinding keys", binding.keys)?
+        if !ids.insert(binding.id.clone()) { fail Error { message: "Duplicate keybinding ID" } }
+        if keybinding_action(binding.action).is_none() {
+            fail Error { message: "Unknown keybinding action" }
+        }
+    }
+}
